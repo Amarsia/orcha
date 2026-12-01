@@ -1,5 +1,11 @@
 # orchajs
 
+## 0.29.2
+
+### Patch Changes
+
+- [#150](https://github.com/Amarsia/orcha/pull/150) [`b53e9a4`](https://github.com/Amarsia/orcha/commit/b53e9a4f042bd8095fce7611b615e4913311ad9f) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Recompile `orcha/` agent definitions in development and test runtimes instead of loading a stale `.orcha/dist/manifest.json` cache. Precompiled runtimes (`ORCHA_USE_BUILD=1`, `NODE_ENV=production`, or AWS Lambda) continue loading `.orcha/dist/manifest.json` directly.
+
 ## 0.29.1
 
 ### Patch Changes
