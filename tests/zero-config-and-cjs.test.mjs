@@ -245,3 +245,67 @@ test("zero-config browser and react-native entry points initialize without bundl
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("development runtime recompiles updated orcha/ files instead of loading stale .orcha/dist/manifest.json", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "orchajs-dev-manifest-freshness-"));
+  try {
+    await createZeroConfigFixture(root);
+    const consumerPackageRoot = await copyPackageToConsumerNodeModules(root);
+
+    const runInitScript = resolve(root, "run-init.mjs");
+    await writeFile(
+      runInitScript,
+      [
+        `import { orcha } from ${JSON.stringify(pathToFileURL(resolve(consumerPackageRoot, "dist/orcha.js")).href)};`,
+        `orcha.init({`,
+        `  providers: { openai: "test-key" },`,
+        `  agents: { assistant: "./assistant" },`,
+        `});`,
+        `process.stdout.write(JSON.stringify({`,
+        `  initialized: orcha.isInitialized(),`,
+        `  systemPrompt: orcha.getCompiledBundle().agents.assistant.systemPrompt,`,
+        `}));`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const firstRun = await executeFile(process.execPath, [runInitScript], {
+      cwd: root,
+    });
+    assert.match(JSON.parse(firstRun.stdout).systemPrompt, /You are a helpful assistant/);
+    const manifestPath = resolve(root, ".orcha/dist/manifest.json");
+    const firstManifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    assert.match(firstManifest.agents.assistant.systemPrompt, /You are a helpful assistant/);
+
+    await writeFile(
+      resolve(root, "orcha/assistant/instructions.md"),
+      "You are an updated assistant.\n",
+      "utf8",
+    );
+
+    const secondRun = await executeFile(process.execPath, [runInitScript], {
+      cwd: root,
+    });
+    assert.match(JSON.parse(secondRun.stdout).systemPrompt, /You are an updated assistant/);
+    const secondManifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    assert.match(secondManifest.agents.assistant.systemPrompt, /You are an updated assistant/);
+
+    await writeFile(
+      resolve(root, "orcha/assistant/instructions.md"),
+      "You should be ignored when precompiled.\n",
+      "utf8",
+    );
+
+    const precompiledRun = await executeFile(process.execPath, [runInitScript], {
+      cwd: root,
+      env: { ...process.env, ORCHA_USE_BUILD: "1" },
+    });
+    assert.match(
+      JSON.parse(precompiledRun.stdout).systemPrompt,
+      /You are an updated assistant/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
