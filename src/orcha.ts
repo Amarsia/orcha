@@ -76,7 +76,7 @@ function getSharedNodeOrcha(): OrchaClient {
         }
         const precompiled = isPrecompiledRuntime();
         const manifestFile = compiledManifestPath(projectRoot);
-        if (precompiled || existsSync(manifestFile)) {
+        if (precompiled) {
           return loadCompiledManifest(projectRoot, configuration);
         }
         const registryRoot = resolve(projectRoot, "orcha");
@@ -89,6 +89,9 @@ function getSharedNodeOrcha(): OrchaClient {
           );
           persistDevManifest(projectRoot, manifestFile, compiled);
           return compiled;
+        }
+        if (existsSync(manifestFile)) {
+          return loadCompiledManifest(projectRoot, configuration);
         }
         throw new Error(
           'Orcha agents could not be found in "orcha/" and no precompiled manifest exists at ".orcha/dist/manifest.json". Run "npx orchajs init" or "npx orchajs build".',
