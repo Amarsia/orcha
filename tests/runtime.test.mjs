@@ -2598,6 +2598,7 @@ test(
       outputType: "json",
       outputSchema,
       reasoningLevel: "LOW",
+      actions: {},
     },
   );
   try {
@@ -2671,6 +2672,62 @@ test(
   } finally {
     await fixture.dispose();
   }
+  },
+);
+
+test(
+  "Google GenAI omits responseMimeType when JSON output is combined with tools",
+  { skip: !googleProvidersAvailable },
+  async () => {
+    const outputSchema = {
+      type: "object",
+      properties: { accepted: { type: "boolean" } },
+      required: ["accepted"],
+      additionalProperties: false,
+    };
+    const fixture = await createRuntimeFixture(
+      () => ({
+        chunks: [
+          {
+            responseId: "google_tools_json",
+            candidates: [
+              {
+                content: {
+                  role: "model",
+                  parts: [{ text: '{"accepted":true}' }],
+                },
+                finishReason: "STOP",
+              },
+            ],
+            usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2 },
+          },
+        ],
+      }),
+      {
+        provider: "googlegenai",
+        outputType: "json",
+        outputSchema,
+      },
+    );
+    try {
+      const result = await fixture.client.testAgent.run("Check and return JSON.").result;
+      assert.equal(result.status, "completed");
+      assert.deepEqual(result.output, { accepted: true });
+      assert.equal(
+        fixture.requests[0].generationConfig.responseMimeType,
+        undefined,
+      );
+      assert.ok(
+        Array.isArray(fixture.requests[0].tools) &&
+          fixture.requests[0].tools.length > 0,
+      );
+      assert.match(
+        fixture.requests[0].systemInstruction.parts[0].text,
+        /"accepted"/,
+      );
+    } finally {
+      await fixture.dispose();
+    }
   },
 );
 
@@ -4663,7 +4720,7 @@ async function createRuntimeFixture(responseFactory, options = {}) {
           : {}),
         skills: options.skills ?? {},
         evaluations: options.evaluations ?? {},
-        actions: {
+        actions: options.actions ?? {
           request_invoice_approval: {
             name: "request_invoice_approval",
             directoryName: "requestInvoiceApproval",

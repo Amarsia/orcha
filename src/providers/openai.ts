@@ -371,12 +371,28 @@ function toProviderResponse(
       typeof item.name === "string" &&
       typeof item.arguments === "string"
     ) {
-      content.push({
-        type: "tool_call",
-        callId: item.call_id,
-        name: item.name,
-        arguments: parseFunctionArguments(item.arguments, item.name),
-      });
+      if (
+        response.status === "incomplete" &&
+        response.incomplete_details?.reason === "max_output_tokens"
+      ) {
+        try {
+          content.push({
+            type: "tool_call",
+            callId: item.call_id,
+            name: item.name,
+            arguments: parseFunctionArguments(item.arguments, item.name),
+          });
+        } catch {
+          // Truncated tool call arguments due to max_output_tokens; let normalizeStopReason report max_tokens.
+        }
+      } else {
+        content.push({
+          type: "tool_call",
+          callId: item.call_id,
+          name: item.name,
+          arguments: parseFunctionArguments(item.arguments, item.name),
+        });
+      }
       continue;
     }
     if (item.type === "reasoning" && typeof item.id === "string") {
