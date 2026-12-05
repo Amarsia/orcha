@@ -1,0 +1,27 @@
+{
+  "name": "fetch_medium_portfolio",
+  "description": "Fetch the account's full portfolio holdings (~10 KB, Tier 2: inline + stored in session storage).",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "accountId": { "type": "string" }
+    },
+    "required": ["accountId"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "accountId": { "type": "string" },
+      "asOfDate": { "type": "string" },
+      "holdings": {
+        "type": "array",
+        "items": { "type": "object" }
+      }
+    },
+    "required": ["accountId", "asOfDate", "holdings"],
+    "additionalProperties": false
+  },
+  "timeoutMs": 5000,
+  "sideEffect": false
+}

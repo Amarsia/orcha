@@ -1,0 +1,57 @@
+{
+  "name": "Data Extractor Bot",
+  "description": "Supplemental regional compliance extractor that fetches jurisdiction rules and summarizes findings.",
+  "provider": "googlegenai",
+  "model": "gemini-2.5-flash",
+  "region": "provider_managed",
+  "maxTokens": 2048,
+  "outputType": "json",
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "accountId": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      },
+      "ruleCount": {
+        "type": "number"
+      },
+      "rules": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "ruleId": {
+              "type": "string"
+            },
+            "jurisdiction": {
+              "type": "string"
+            },
+            "severity": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ruleId",
+            "jurisdiction",
+            "severity",
+            "description"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "required": [
+      "accountId",
+      "summary",
+      "ruleCount",
+      "rules"
+    ],
+    "additionalProperties": false
+  }
+}
