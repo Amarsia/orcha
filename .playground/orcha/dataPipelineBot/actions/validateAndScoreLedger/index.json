@@ -1,0 +1,60 @@
+{
+  "name": "validate_and_score_ledger",
+  "description": "Deterministically validate the full ledger records against the portfolio and config, returning summary metrics and a checksum.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "config": {
+        "type": "object",
+        "properties": {
+          "accountId": { "type": "string" },
+          "fiscalYear": { "type": "number" },
+          "currency": { "type": "string" },
+          "auditMode": { "type": "string" },
+          "riskThreshold": { "type": "number" }
+        },
+        "required": ["accountId", "fiscalYear", "currency", "auditMode", "riskThreshold"]
+      },
+      "portfolio": {
+        "type": "object",
+        "properties": {
+          "accountId": { "type": "string" },
+          "asOfDate": { "type": "string" },
+          "holdings": {
+            "type": "array",
+            "items": { "type": "object" }
+          }
+        },
+        "required": ["accountId", "asOfDate", "holdings"]
+      },
+      "records": {
+        "type": "array",
+        "items": { "type": "object" }
+      }
+    },
+    "required": ["config", "portfolio", "records"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "passed": { "type": "boolean" },
+      "recordCount": { "type": "number" },
+      "holdingCount": { "type": "number" },
+      "totalGrossAmount": { "type": "number" },
+      "flaggedCount": { "type": "number" },
+      "checksum": { "type": "string" }
+    },
+    "required": [
+      "passed",
+      "recordCount",
+      "holdingCount",
+      "totalGrossAmount",
+      "flaggedCount",
+      "checksum"
+    ],
+    "additionalProperties": false
+  },
+  "timeoutMs": 10000,
+  "sideEffect": false
+}

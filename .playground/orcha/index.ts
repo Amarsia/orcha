@@ -47,5 +47,11 @@ orcha.init({
         memory: "./mcp/memory",
       },
     },
+    dataPipelineBot: {
+      path: "./dataPipelineBot",
+      subagents: {
+        dataExtractor: "./dataExtractorBot",
+      },
+    },
   },
 });

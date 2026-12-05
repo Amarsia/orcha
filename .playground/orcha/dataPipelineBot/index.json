@@ -1,0 +1,179 @@
+{
+  "name": "Data Pipeline Bot",
+  "description": "Data-heavy financial pipeline that fetches small config, medium portfolio, large 500-record ledger, delegates supplemental extraction to a subagent, validates everything, and outputs a complete structured JSON report.",
+  "provider": "googlegenai",
+  "model": "gemini-2.5-flash",
+  "region": "provider_managed",
+  "maxTokens": 4096,
+  "outputType": "json",
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "accountId": {
+        "type": "string"
+      },
+      "fiscalYear": {
+        "type": "number"
+      },
+      "config": {
+        "type": "object",
+        "properties": {
+          "accountId": {
+            "type": "string"
+          },
+          "fiscalYear": {
+            "type": "number"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "auditMode": {
+            "type": "string"
+          },
+          "riskThreshold": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "accountId",
+          "fiscalYear",
+          "currency",
+          "auditMode",
+          "riskThreshold"
+        ],
+        "additionalProperties": false
+      },
+      "validationSummary": {
+        "type": "object",
+        "properties": {
+          "passed": {
+            "type": "boolean"
+          },
+          "recordCount": {
+            "type": "number"
+          },
+          "holdingCount": {
+            "type": "number"
+          },
+          "totalGrossAmount": {
+            "type": "number"
+          },
+          "flaggedCount": {
+            "type": "number"
+          },
+          "checksum": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "passed",
+          "recordCount",
+          "holdingCount",
+          "totalGrossAmount",
+          "flaggedCount",
+          "checksum"
+        ],
+        "additionalProperties": false
+      },
+      "subagentInsight": {
+        "type": "string"
+      },
+      "holdings": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "holdingId": {
+              "type": "string"
+            },
+            "ticker": {
+              "type": "string"
+            },
+            "sector": {
+              "type": "string"
+            },
+            "shares": {
+              "type": "number"
+            },
+            "costBasisUsd": {
+              "type": "number"
+            },
+            "marketPriceUsd": {
+              "type": "number"
+            },
+            "jurisdiction": {
+              "type": "string"
+            },
+            "taxLotNotes": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "holdingId",
+            "ticker",
+            "sector",
+            "shares",
+            "costBasisUsd",
+            "marketPriceUsd",
+            "jurisdiction",
+            "taxLotNotes"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "records": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "recordId": {
+              "type": "string"
+            },
+            "accountId": {
+              "type": "string"
+            },
+            "category": {
+              "type": "string"
+            },
+            "amountUsd": {
+              "type": "number"
+            },
+            "taxableAmountUsd": {
+              "type": "number"
+            },
+            "postedDate": {
+              "type": "string"
+            },
+            "counterparty": {
+              "type": "string"
+            },
+            "memo": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "recordId",
+            "accountId",
+            "category",
+            "amountUsd",
+            "taxableAmountUsd",
+            "postedDate",
+            "counterparty",
+            "memo"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "required": [
+      "accountId",
+      "fiscalYear",
+      "config",
+      "validationSummary",
+      "subagentInsight",
+      "holdings",
+      "records"
+    ],
+    "additionalProperties": false
+  }
+}

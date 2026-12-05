@@ -1,0 +1,26 @@
+{
+  "name": "fetch_small_config",
+  "description": "Fetch compact account audit configuration (Tier 1: small inline payload under 2 KB).",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "accountId": { "type": "string" }
+    },
+    "required": ["accountId"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "accountId": { "type": "string" },
+      "fiscalYear": { "type": "number" },
+      "currency": { "type": "string" },
+      "auditMode": { "type": "string" },
+      "riskThreshold": { "type": "number" }
+    },
+    "required": ["accountId", "fiscalYear", "currency", "auditMode", "riskThreshold"],
+    "additionalProperties": false
+  },
+  "timeoutMs": 5000,
+  "sideEffect": false
+}

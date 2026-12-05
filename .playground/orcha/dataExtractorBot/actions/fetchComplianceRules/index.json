@@ -1,0 +1,26 @@
+{
+  "name": "fetch_compliance_rules",
+  "description": "Fetch regional compliance rules for an account (~6 KB, Tier 2 payload inside a subagent).",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "accountId": { "type": "string" }
+    },
+    "required": ["accountId"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "accountId": { "type": "string" },
+      "rules": {
+        "type": "array",
+        "items": { "type": "object" }
+      }
+    },
+    "required": ["accountId", "rules"],
+    "additionalProperties": false
+  },
+  "timeoutMs": 5000,
+  "sideEffect": false
+}

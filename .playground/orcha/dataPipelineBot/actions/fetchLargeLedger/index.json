@@ -1,0 +1,29 @@
+{
+  "name": "fetch_large_ledger",
+  "description": "Fetch the full 500-record transaction ledger (~115 KB, Tier 3: offloaded to session storage).",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "accountId": { "type": "string" },
+      "recordCount": { "type": "number" }
+    },
+    "required": ["accountId"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "accountId": { "type": "string" },
+      "generatedAt": { "type": "string" },
+      "totalRecords": { "type": "number" },
+      "records": {
+        "type": "array",
+        "items": { "type": "object" }
+      }
+    },
+    "required": ["accountId", "generatedAt", "totalRecords", "records"],
+    "additionalProperties": false
+  },
+  "timeoutMs": 10000,
+  "sideEffect": false
+}
