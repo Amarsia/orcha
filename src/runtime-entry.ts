@@ -10,6 +10,15 @@ export {
 export type {
   SessionStoreMigrationResult,
 } from "./storage/migrate.js";
+export { MemorySessionDataStore } from "./storage/session-data-store.js";
+export type {
+  SessionDataEntryMeta,
+  SessionDataHandle,
+  SessionDataPathResolution,
+  SessionDataStore,
+  SessionDataSummary,
+  SessionDataValueKind,
+} from "./storage/session-data-store.js";
 export type {
   ActionConfiguration,
   AgentTestActionConfiguration,

@@ -3,12 +3,14 @@ import type {
   LocalActionRuntimeConfiguration,
   SessionMetadata,
 } from "../../types.js";
+import type { SessionDataHandle } from "../../storage/session-data-store.js";
 
 export interface LocalActionContext {
   sessionId: string;
   metadata: SessionMetadata;
   idempotencyKey: string;
   env: Record<string, string>;
+  storage?: SessionDataHandle;
   fetch(
     input: string | URL,
     init?: RequestInit,
@@ -22,6 +24,7 @@ export function createLocalActionContext(options: {
   sessionId: string;
   metadata: SessionMetadata;
   idempotencyKey: string;
+  storage?: SessionDataHandle;
 }): LocalActionContext {
   const allowedEnvironment = new Set(options.action.permissions?.env ?? []);
   const env = Object.fromEntries(
@@ -37,6 +40,7 @@ export function createLocalActionContext(options: {
     metadata: Object.freeze({ ...options.metadata }),
     idempotencyKey: options.idempotencyKey,
     env: Object.freeze(env),
+    ...(options.storage ? { storage: options.storage } : {}),
     fetch: async (input: string | URL, init?: RequestInit) => {
       const url = new URL(input);
       if (url.protocol !== "https:" && url.protocol !== "http:") {

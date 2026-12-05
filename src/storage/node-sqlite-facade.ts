@@ -1,5 +1,10 @@
 import { requireRuntimeModule } from "../runtime/node-module-loader.js";
 import type { SessionEvent, SessionStore } from "../types.js";
+import type {
+  SessionDataEntryMeta,
+  SessionDataPathResolution,
+  SessionDataStore,
+} from "./session-data-store.js";
 
 /**
  * Backwards-compatible lazy facade for SQLite storage. The native-backed
@@ -78,5 +83,72 @@ export class NodeSqliteSessionStore implements SessionStore {
   describeLocation(sessionId: string): Promise<string> {
     return this.#store.describeLocation?.(sessionId) ??
       Promise.resolve(this.databasePath);
+  }
+}
+
+/**
+ * Lazy facade for SQLite session data storage. Keeps optional `better-sqlite3`
+ * out of default ESM/CJS bundle graphs until instantiated.
+ */
+export class NodeSqliteSessionDataStore implements SessionDataStore {
+  readonly #store: SessionDataStore;
+  readonly databasePath: string;
+  readonly agentName: string;
+
+  constructor(
+    directory = ".orcha/sessions",
+    projectRoot = process.cwd(),
+    agentName?: string,
+  ) {
+    const { NodeSqliteSessionDataStore: SqliteDataStore } =
+      requireRuntimeModule<typeof import("./node-sqlite.js")>([
+        "orchajs",
+        "storage",
+        "sqlite",
+      ]);
+    const store = new SqliteDataStore(directory, projectRoot, agentName);
+    this.#store = store;
+    this.databasePath = store.databasePath;
+    this.agentName = store.agentName;
+  }
+
+  get(sessionId: string, key: string): Promise<unknown | undefined> {
+    return this.#store.get(sessionId, key);
+  }
+
+  set(
+    sessionId: string,
+    key: string,
+    value: unknown,
+  ): Promise<SessionDataEntryMeta> {
+    return this.#store.set(sessionId, key, value);
+  }
+
+  patch(
+    sessionId: string,
+    key: string,
+    path: string,
+    value: unknown,
+  ): Promise<SessionDataEntryMeta> {
+    return this.#store.patch(sessionId, key, path, value);
+  }
+
+  delete(sessionId: string, key: string): Promise<boolean> {
+    return this.#store.delete(sessionId, key);
+  }
+
+  list(sessionId: string): Promise<SessionDataEntryMeta[]> {
+    return this.#store.list(sessionId);
+  }
+
+  resolvePath(
+    sessionId: string,
+    refPath: string,
+  ): Promise<SessionDataPathResolution> {
+    return this.#store.resolvePath(sessionId, refPath);
+  }
+
+  clear(sessionId: string): Promise<void> {
+    return this.#store.clear(sessionId);
   }
 }

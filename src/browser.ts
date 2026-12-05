@@ -47,3 +47,7 @@ function getSharedBrowserOrcha(): OrchaClient {
 export const orcha: OrchaClient = getSharedBrowserOrcha();
 
 export * from "./runtime-entry.js";
+export {
+  BrowserIndexedDbSessionDataStore,
+  BrowserIndexedDbSessionStore,
+} from "./storage/browser-indexeddb.js";

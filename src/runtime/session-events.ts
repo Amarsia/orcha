@@ -112,7 +112,10 @@ export function messagesFromEvents(
       const provider = isProviderName(event.data.provider)
         ? event.data.provider
         : inferAssistantProvider(event.data.content);
-      const content = normalizeAssistantBlocks(event.data.content);
+      const rawBlocks = Array.isArray(event.data.llmContent)
+        ? event.data.llmContent
+        : event.data.content;
+      const content = normalizeAssistantBlocks(rawBlocks);
       if (!content) {
         continue;
       }

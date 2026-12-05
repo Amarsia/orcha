@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { syncAmarsiaProject } from "../amarsia/sync.js";
 import { createSessionStore } from "../storage/create-store.js";
+import { NodeFileSessionDataStore } from "../storage/node-session-data-store.js";
+import { NodeSqliteSessionDataStore } from "../storage/node-sqlite-facade.js";
 import { createCloudSessionStore } from "./optional-features.js";
 import type { RuntimePlatform } from "./platform.js";
 
@@ -34,6 +36,21 @@ export const nodeRuntimePlatform: RuntimePlatform = {
       endpoint: configuration.amarsia.endpoint,
       agentName: manifest.key ?? manifest.name,
     });
+  },
+  createSessionDataStore({ configuration, projectRoot, manifest }) {
+    const strategy = configuration.storage?.strategy;
+    if (strategy === "sqlite") {
+      return new NodeSqliteSessionDataStore(
+        configuration.storage?.directory,
+        projectRoot,
+        manifest.key ?? manifest.name,
+      );
+    }
+    return new NodeFileSessionDataStore(
+      configuration.storage?.directory,
+      projectRoot,
+      manifest.key ?? manifest.name,
+    );
   },
   syncProject({ configuration, bundle, projectRoot }) {
     if (!configuration.amarsia?.key) {

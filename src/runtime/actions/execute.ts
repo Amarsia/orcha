@@ -3,6 +3,7 @@ import type {
   LocalActionRuntimeConfiguration,
   SessionMetadata,
 } from "../../types.js";
+import type { SessionDataHandle } from "../../storage/session-data-store.js";
 import { createLocalActionContext } from "./context.js";
 import type { LocalActionContext } from "./context.js";
 
@@ -42,12 +43,13 @@ export function setNativeRuntimeLoader(loader: NativeRuntimeLoader): void {
 }
 
 export async function executeLocalAction(options: {
-  action: CompiledActionManifest,
+  action: CompiledActionManifest;
   parameters: Record<string, unknown>;
   configuration: LocalActionRuntimeConfiguration;
   sessionId: string;
   metadata: SessionMetadata;
   idempotencyKey: string;
+  storage?: SessionDataHandle;
 }): Promise<unknown> {
   const context = createLocalActionContext(options);
   if (options.configuration.runtime === "native") {

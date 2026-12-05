@@ -49,3 +49,7 @@ function getSharedReactNativeOrcha(): OrchaClient {
 export const orcha: OrchaClient = getSharedReactNativeOrcha();
 
 export * from "./runtime-entry.js";
+export {
+  ReactNativeJsonlSessionStore,
+  ReactNativeSessionDataStore,
+} from "./storage/react-native-jsonl.js";

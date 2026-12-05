@@ -1,4 +1,8 @@
-import { BrowserIndexedDbSessionStore } from "../storage/browser-indexeddb.js";
+import {
+  BrowserIndexedDbSessionDataStore,
+  BrowserIndexedDbSessionStore,
+} from "../storage/browser-indexeddb.js";
+import { MemorySessionDataStore } from "../storage/session-data-store.js";
 import type { RuntimePlatform } from "./platform.js";
 import { createCloudSessionStore } from "./optional-features.js";
 import { portableRandomUUID } from "./random-id.js";
@@ -31,5 +35,14 @@ export const browserRuntimePlatform: RuntimePlatform = {
       endpoint: configuration.amarsia.endpoint,
       agentName: manifest.key ?? manifest.name,
     });
+  },
+  createSessionDataStore({ configuration, manifest }) {
+    if (typeof indexedDB === "undefined") {
+      return new MemorySessionDataStore();
+    }
+    return new BrowserIndexedDbSessionDataStore(
+      manifest.key ?? manifest.name,
+      configuration.storage?.directory ?? "orchajs",
+    );
   },
 };
