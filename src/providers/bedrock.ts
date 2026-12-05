@@ -252,10 +252,24 @@ async function buildConverseInput(
   }
 
   if (request.reasoningLevel && isAnthropicModel(request.model)) {
-    input.additionalModelRequestFields = {
-      thinking: { type: "adaptive" },
-      output_config: { effort: request.reasoningLevel },
-    };
+    if (supportsAnthropicAdaptiveThinking(request.model)) {
+      input.additionalModelRequestFields = {
+        thinking: { type: "adaptive" },
+        output_config: { effort: request.reasoningLevel },
+      };
+    } else {
+      const budgetTokens = anthropicThinkingBudgetTokens(request.reasoningLevel);
+      input.additionalModelRequestFields = {
+        thinking: { type: "enabled", budget_tokens: budgetTokens },
+      };
+      const configuredMax = input.inferenceConfig?.maxTokens;
+      if (configuredMax !== undefined && configuredMax <= budgetTokens) {
+        input.inferenceConfig = {
+          ...input.inferenceConfig,
+          maxTokens: budgetTokens + 4096,
+        };
+      }
+    }
   }
 
   return input;
@@ -940,6 +954,23 @@ function isAnthropicModel(model: string): boolean {
     normalized.includes("anthropic.") ||
     normalized.includes("claude")
   );
+}
+
+function supportsAnthropicAdaptiveThinking(model: string): boolean {
+  return /claude-(?:opus|sonnet|haiku)-4-6\b|claude-4-6\b/i.test(model);
+}
+
+function anthropicThinkingBudgetTokens(level: string): number {
+  switch (level) {
+    case "low":
+      return 1024;
+    case "medium":
+      return 4096;
+    case "high":
+      return 8192;
+    default:
+      return 2048;
+  }
 }
 
 function isNovaModel(model: string): boolean {

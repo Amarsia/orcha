@@ -220,8 +220,14 @@ export async function generateGoogleContent(
     );
   }
 
+  const useInlineJsonInstruction =
+    request.outputType === "json" && request.tools.length > 0;
+  const systemInstruction = useInlineJsonInstruction
+    ? `${request.systemPrompt}\n\nWhen producing your final non-tool response, return only valid JSON matching this JSON Schema (no markdown fences):\n${JSON.stringify(request.outputSchema ?? {})}`
+    : request.systemPrompt;
+
   const config: GoogleGenerateContentConfig = {
-    systemInstruction: request.systemPrompt,
+    systemInstruction,
     ...(request.maxTokens
       ? { maxOutputTokens: request.maxTokens }
       : {}),
@@ -237,7 +243,7 @@ export async function generateGoogleContent(
       },
     ];
   }
-  if (request.outputType === "json") {
+  if (request.outputType === "json" && request.tools.length === 0) {
     config.responseMimeType = "application/json";
     config.responseJsonSchema = request.outputSchema ?? {};
   }
@@ -273,7 +279,7 @@ export async function generateGoogleContent(
       timeout.signal,
     );
     timeout.signal.throwIfAborted();
-    return toProviderResponse(request, response);
+    return toProviderResponse(request, response, provider);
   } catch (error) {
     if (timeout.didTimeout()) {
       throw timeout.createTimeoutError();
@@ -321,6 +327,7 @@ async function collectGoogleStream(
 function toProviderResponse(
   request: ProviderRequest,
   response: CollectedGoogleResponse,
+  provider: "googlegenai" | "vertexai",
 ): ProviderResponse {
   const content: ProviderAssistantBlock[] = [];
   let toolCallIndex = 0;
@@ -376,6 +383,28 @@ function toProviderResponse(
     toolCalls.length > 0,
     response.promptBlockReason !== undefined,
   );
+
+  if (
+    toolCalls.length === 0 &&
+    textOutput.trim().length === 0 &&
+    response.finishReason &&
+    response.finishReason !== "STOP" &&
+    response.finishReason !== "MAX_TOKENS"
+  ) {
+    throw new OrchaError(
+      "provider_error",
+      `Google Gemini terminated without output (finishReason: ${response.finishReason}).`,
+      {
+        retryable: response.finishReason === "MALFORMED_FUNCTION_CALL",
+        details: {
+          provider,
+          model: request.model,
+          finishReason: response.finishReason,
+          responseId: response.responseId,
+        },
+      },
+    );
+  }
 
   return resolveProviderStructuredOutput(
     request,

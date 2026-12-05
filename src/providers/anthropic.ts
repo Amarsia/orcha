@@ -598,9 +598,21 @@ function getReasoningConfiguration(request: ProviderRequest): {
   if (!request.reasoningLevel) {
     return { maxTokens: baseMaxTokens };
   }
+  if (/claude-(?:opus|sonnet|haiku)-4-6\b|claude-4-6\b/i.test(request.model)) {
+    return {
+      maxTokens: baseMaxTokens,
+      thinking: { type: "adaptive" },
+      outputConfig: { effort: request.reasoningLevel },
+    };
+  }
+  const budgetTokens =
+    request.reasoningLevel === "low"
+      ? 1024
+      : request.reasoningLevel === "medium"
+        ? 4096
+        : 8192;
   return {
-    maxTokens: baseMaxTokens,
-    thinking: { type: "adaptive" },
-    outputConfig: { effort: request.reasoningLevel },
+    maxTokens: Math.max(baseMaxTokens, budgetTokens + 4096),
+    thinking: { type: "enabled", budget_tokens: budgetTokens },
   };
 }
