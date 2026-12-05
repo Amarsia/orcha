@@ -1,4 +1,7 @@
-import { ReactNativeJsonlSessionStore } from "../storage/react-native-jsonl.js";
+import {
+  ReactNativeJsonlSessionStore,
+  ReactNativeSessionDataStore,
+} from "../storage/react-native-jsonl.js";
 import type { RuntimePlatform } from "./platform.js";
 import { createCloudSessionStore } from "./optional-features.js";
 import { portableRandomUUID } from "./random-id.js";
@@ -30,5 +33,8 @@ export const reactNativeRuntimePlatform: RuntimePlatform = {
       endpoint: configuration.amarsia.endpoint,
       agentName: manifest.key ?? manifest.name,
     });
+  },
+  createSessionDataStore({ manifest }) {
+    return new ReactNativeSessionDataStore(manifest.key ?? manifest.name);
   },
 };

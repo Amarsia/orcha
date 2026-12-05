@@ -72,6 +72,31 @@ import type {
 import { McpClientPool } from "./mcp/client.js";
 import type { AvailableMcpTool } from "./mcp/client.js";
 import { portableRandomUUID } from "./random-id.js";
+import {
+  createSessionDataHandle,
+  MemorySessionDataStore,
+  measureJsonBytes,
+} from "../storage/session-data-store.js";
+import type {
+  SessionDataEntryMeta,
+  SessionDataHandle,
+  SessionDataStore,
+} from "../storage/session-data-store.js";
+import type { SessionRefFallbackResolver } from "./session-data-protocol.js";
+import {
+  applyTieredPayloadStorage,
+  buildActionOutputStorageKey,
+  buildRunInputStorageKey,
+  buildRunOutputStorageKey,
+  buildSessionStoragePromptSection,
+  buildSubagentOutputStorageKey,
+  executeSessionStorageTool,
+  hydrateSessionRefs,
+  SESSION_DATA_INLINE_STORE_BYTES,
+  SESSION_STORAGE_TOOL_NAMES,
+  sessionStorageToolDefinitions,
+  withSessionRefSchema,
+} from "./session-data-protocol.js";
 
 interface PendingClientActions {
   run: number;
@@ -103,6 +128,7 @@ export class RuntimeAgent implements AgentRuntime {
   readonly #manifest: CompiledAgentManifest;
   readonly #configuration: ProjectConfiguration;
   readonly #store: SessionStore;
+  readonly #dataStore: SessionDataStore;
   readonly #activeSessions: Set<string>;
   readonly #sessionControls: Map<string, RuntimeSessionControl>;
   readonly #backgroundSessionMutations = new Set<string>();
@@ -127,6 +153,7 @@ export class RuntimeAgent implements AgentRuntime {
     manifest: CompiledAgentManifest;
     configuration: ProjectConfiguration;
     store: SessionStore;
+    dataStore?: SessionDataStore;
     activeSessions: Set<string>;
     sessionControls?: Map<string, RuntimeSessionControl>;
     generateProviderResponse: ProviderResponseGenerator;
@@ -139,6 +166,7 @@ export class RuntimeAgent implements AgentRuntime {
     this.#manifest = options.manifest;
     this.#configuration = options.configuration;
     this.#store = options.store;
+    this.#dataStore = options.dataStore ?? new MemorySessionDataStore();
     this.#activeSessions = options.activeSessions;
     this.#sessionControls = options.sessionControls ?? new Map();
     this.#generateProviderResponse = options.generateProviderResponse;
@@ -208,6 +236,7 @@ export class RuntimeAgent implements AgentRuntime {
     sessionId: string,
     input: AgentInput | AgentContentInput,
     lineage: SessionLineage,
+    sharedDataHandle?: SessionDataHandle,
   ): Execution {
     const normalized = isAgentInputObject(input) ? input : { content: input };
     return this.#run(
@@ -217,6 +246,7 @@ export class RuntimeAgent implements AgentRuntime {
       },
       lineage,
       sessionId,
+      sharedDataHandle,
     );
   }
 
@@ -224,6 +254,7 @@ export class RuntimeAgent implements AgentRuntime {
     input: AgentInput | AgentContentInput,
     lineage?: SessionLineage,
     requestedSessionId?: string,
+    sharedDataHandle?: SessionDataHandle,
   ): Execution {
     const sessionId =
       requestedSessionId ??
@@ -257,6 +288,7 @@ export class RuntimeAgent implements AgentRuntime {
         publishOutput,
         publishSnapshot,
         lineage,
+        sharedDataHandle,
       ),
     );
   }
@@ -844,6 +876,7 @@ export class RuntimeAgent implements AgentRuntime {
     publishOutput?: OutputSnapshotPublisher<unknown>,
     publishSnapshot?: ExecutionSnapshotPublisher<unknown>,
     lineage?: SessionLineage,
+    sharedDataHandle?: SessionDataHandle,
   ): Promise<RunResult> {
     let content: MessageContent[] | undefined;
     try {
@@ -975,6 +1008,21 @@ export class RuntimeAgent implements AgentRuntime {
         }
       }
 
+      const rootSessionId =
+        lineage?.rootSessionId ??
+        sessionLineage(sessionEvents)?.rootSessionId ??
+        sessionId;
+      const dataHandle =
+        sharedDataHandle ??
+        createSessionDataHandle(this.#dataStore, rootSessionId);
+
+      const preparedContent = await prepareInputContentWithSessionStorage(
+        input.content,
+        content,
+        writer.run,
+        dataHandle,
+      );
+
       const runEvents = [
         writer.create("run.started", {
           status: "running",
@@ -988,14 +1036,14 @@ export class RuntimeAgent implements AgentRuntime {
         }),
         writer.create("message.created", {
           role: "user",
-          content,
+          content: preparedContent,
         }),
       ];
       await this.#store.append(sessionId, runEvents);
 
       const messages: ProviderMessage[] = [
         ...messagesFromEvents(sessionEvents),
-        { role: "user", content },
+        { role: "user", content: preparedContent },
       ];
       return this.#continue(
         sessionId,
@@ -1007,6 +1055,7 @@ export class RuntimeAgent implements AgentRuntime {
         0,
         publishOutput,
         publishSnapshot,
+        dataHandle,
       );
     });
   }
@@ -1104,6 +1153,13 @@ export class RuntimeAgent implements AgentRuntime {
         });
         continuationEvents.push(resolved);
       }
+      const rootSessionId =
+        sessionLineage(events)?.rootSessionId ?? sessionId;
+      const dataHandle = createSessionDataHandle(
+        this.#dataStore,
+        rootSessionId,
+      );
+
       const existingToolMessage = events.find(
         (event) =>
           event.run === pending.run &&
@@ -1112,6 +1168,31 @@ export class RuntimeAgent implements AgentRuntime {
           event.sequence > pending.requestSequence,
       );
       if (!existingToolMessage) {
+        const clientProviderResults = await Promise.all(
+          normalizedResults.map(async (result) => {
+            const base = toProviderToolResult(result, this.#projectRoot);
+            if (base.isError) {
+              return base;
+            }
+            const callName =
+              pending.calls.find((call) => call.callId === result.callId)
+                ?.name ?? "client_action";
+            const ordinal = resolveActionCallOrdinal(
+              events,
+              callName,
+              result.callId,
+            );
+            const tiered = await applyTieredPayloadStorage(
+              buildActionOutputStorageKey(callName, ordinal),
+              base.output,
+              dataHandle,
+            );
+            return {
+              ...base,
+              output: tiered.llmPayload,
+            };
+          }),
+        );
         continuationEvents.push(
           writer.create("message.created", {
             role: "tool",
@@ -1120,9 +1201,7 @@ export class RuntimeAgent implements AgentRuntime {
                 pending.toolCallOrder,
                 [
                   ...pending.localResults,
-                  ...normalizedResults.map((result) =>
-                    toProviderToolResult(result, this.#projectRoot),
-                  ),
+                  ...clientProviderResults,
                 ],
               ),
             ],
@@ -1144,6 +1223,7 @@ export class RuntimeAgent implements AgentRuntime {
         0,
         publishOutput,
         publishSnapshot,
+        dataHandle,
       );
     });
   }
@@ -1158,6 +1238,11 @@ export class RuntimeAgent implements AgentRuntime {
     toolRound = 0,
     publishOutput?: OutputSnapshotPublisher<unknown>,
     publishSnapshot?: ExecutionSnapshotPublisher<unknown>,
+    dataHandle: SessionDataHandle = createSessionDataHandle(
+      this.#dataStore,
+      sessionLineage(previousEvents)?.rootSessionId ?? sessionId,
+    ),
+    finalRefRetries = 0,
   ): Promise<RunResult> {
     try {
       const controlResult = await this.#applyRequestedControl(
@@ -1193,21 +1278,42 @@ export class RuntimeAgent implements AgentRuntime {
         ...new Set([...localActionNames, ...capabilities]),
       ];
       const mcpTools = await this.#mcp.tools(signal);
+      const storedEntries = await dataHandle.list();
+      const hasWorkflowTools =
+        availableToolNames.length > 0 ||
+        mcpTools.length > 0 ||
+        Object.keys(this.#subagents).length > 0;
+      const sessionStorageEnabled =
+        hasWorkflowTools || storedEntries.length > 0;
+
       assertUniqueProviderToolNames(
         Object.keys(this.#manifest.actions ?? {}),
         mcpTools,
         Object.keys(this.#manifest.skills ?? {}),
         Object.keys(this.#subagents).length > 0,
+        sessionStorageEnabled,
       );
-      const providerTools = availableToolNames.map((name) => {
-        const action = this.#manifest.actions[name];
-        return {
-          name: action.name,
-          description: action.description,
-          parameters: action.parameters,
-        };
-      });
-      providerTools.push(...mcpTools);
+      const providerTools: ProviderToolDefinition[] = availableToolNames.map(
+        (name) => {
+          const action = this.#manifest.actions[name];
+          return {
+            name: action.name,
+            description: action.description,
+            parameters: sessionStorageEnabled
+              ? withSessionRefSchema(action.parameters)
+              : action.parameters,
+          };
+        },
+      );
+      providerTools.push(
+        ...mcpTools.map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          parameters: sessionStorageEnabled
+            ? withSessionRefSchema(tool.parameters)
+            : tool.parameters,
+        })),
+      );
       const skills = this.#manifest.skills ?? {};
       if (Object.keys(skills).length > 0) {
         providerTools.push({
@@ -1229,6 +1335,15 @@ export class RuntimeAgent implements AgentRuntime {
         });
       }
       providerTools.push(...this.#subagentToolDefinitions());
+      if (sessionStorageEnabled) {
+        providerTools.push(...sessionStorageToolDefinitions());
+      }
+      const providerOutputSchema =
+        sessionStorageEnabled &&
+        this.#manifest.outputType === "json" &&
+        this.#manifest.outputSchema
+          ? withSessionRefSchema(this.#manifest.outputSchema)
+          : this.#manifest.outputSchema;
       try {
         response = await withProviderConnectionRetry(
           () =>
@@ -1238,13 +1353,14 @@ export class RuntimeAgent implements AgentRuntime {
               maxTokens: this.#manifest.maxTokens,
               reasoningLevel: this.#manifest.reasoningLevel,
               outputType: this.#manifest.outputType,
-              outputSchema: this.#manifest.outputSchema,
+              outputSchema: providerOutputSchema,
               systemPrompt: buildSystemPrompt(
                 this.#manifest,
                 previousEvents,
                 variables,
                 availableToolNames,
                 mcpTools,
+                sessionStorageEnabled ? storedEntries : undefined,
               ),
               messages,
               tools: providerTools,
@@ -1463,29 +1579,80 @@ export class RuntimeAgent implements AgentRuntime {
       }
 
       if (response.toolCalls.length > 0) {
-        await this.#store.append(sessionId, [assistantEvent]);
-        const eventsAfterAssistant = [...previousEvents, assistantEvent];
-        this.#assertValidToolCalls(response, capabilities, mcpTools);
-        const skillCalls = response.toolCalls.filter(
+        const { validCalls, unknownResults } = this.#partitionToolCalls(
+          response,
+          capabilities,
+          mcpTools,
+          sessionStorageEnabled,
+          providerTools.map((tool) => tool.name),
+        );
+        const skillCalls = validCalls.filter(
           (call) => call.name === LOAD_SKILL_TOOL_NAME,
         );
-        const localCalls = response.toolCalls.filter(
+        const storageCalls = validCalls.filter((call) =>
+          SESSION_STORAGE_TOOL_NAMES.has(call.name),
+        );
+        const localCalls = validCalls.filter(
           (call) =>
             this.#manifest.actions[call.name]?.execution === "local",
         ).map(toClientToolCall);
-        const clientCalls = response.toolCalls.filter(
+        const rawClientCalls = validCalls.filter(
           (call) =>
             this.#manifest.actions[call.name]?.execution === "client",
         ).map(toClientToolCall);
-        const subagentCalls = response.toolCalls.filter((call) =>
+        const subagentCalls = validCalls.filter((call) =>
           SUBAGENT_TOOL_NAMES.has(call.name),
         );
         const mcpToolNames = new Set(
           mcpTools.map((tool) => tool.name),
         );
-        const mcpCalls = response.toolCalls.filter((call) =>
+        const mcpCalls = validCalls.filter((call) =>
           mcpToolNames.has(call.name),
         );
+
+        await this.#store.append(sessionId, [assistantEvent]);
+        const eventsAfterAssistant = [...previousEvents, assistantEvent];
+        const eventRefFallback = buildSessionEventRefFallback(previousEvents);
+
+        const storageResults: ProviderToolResult[] = [];
+        for (const call of storageCalls) {
+          const res = await executeSessionStorageTool(
+            call.name,
+            call.arguments,
+            dataHandle,
+            eventRefFallback,
+          );
+          storageResults.push({
+            callId: call.callId,
+            output: res.output,
+            ...(res.isError ? { isError: true } : {}),
+          });
+        }
+
+        const clientCalls: ClientToolCall[] = [];
+        const clientHydrationErrors: ProviderToolResult[] = [];
+        for (const call of rawClientCalls) {
+          try {
+            const { hydrated } = await hydrateSessionRefs(
+              call.arguments,
+              dataHandle,
+              eventRefFallback,
+            );
+            clientCalls.push({
+              ...call,
+              arguments: hydrated,
+            });
+          } catch (error) {
+            clientHydrationErrors.push({
+              callId: call.callId,
+              output: {
+                error: error instanceof Error ? error.message : String(error),
+              },
+              isError: true,
+            });
+          }
+        }
+
         const skillExecution = await this.#loadSkills(
           sessionId,
           writer,
@@ -1497,6 +1664,7 @@ export class RuntimeAgent implements AgentRuntime {
           writer,
           localCalls,
           eventsAfterAssistant,
+          dataHandle,
         );
         const mcpExecution = await this.#executeMcpToolCalls(
           sessionId,
@@ -1504,6 +1672,7 @@ export class RuntimeAgent implements AgentRuntime {
           mcpCalls,
           eventsAfterAssistant,
           signal,
+          dataHandle,
         );
         const subagentExecution = await this.#executeSubagentToolCalls(
           sessionId,
@@ -1511,19 +1680,25 @@ export class RuntimeAgent implements AgentRuntime {
           subagentCalls,
           eventsAfterAssistant,
           publishSnapshot,
+          dataHandle,
         );
+
+        const combinedLocalResults = [
+          ...unknownResults,
+          ...storageResults,
+          ...clientHydrationErrors,
+          ...skillExecution.results,
+          ...localExecution.results,
+          ...mcpExecution.results,
+          ...subagentExecution.results,
+        ];
 
         if (clientCalls.length > 0) {
           const pauseEvents = [
             writer.create("client_action.requested", {
               status: "waiting",
               calls: clientCalls,
-              localResults: [
-                ...skillExecution.results,
-                ...localExecution.results,
-                ...mcpExecution.results,
-                ...subagentExecution.results,
-              ],
+              localResults: combinedLocalResults,
               toolCallOrder: response.toolCalls.map((call) => call.callId),
             }),
             writer.create("run.paused", {
@@ -1546,12 +1721,7 @@ export class RuntimeAgent implements AgentRuntime {
           role: "tool",
           content: orderProviderToolResults(
             response.toolCalls.map((call) => call.callId),
-            [
-              ...skillExecution.results,
-              ...localExecution.results,
-              ...mcpExecution.results,
-              ...subagentExecution.results,
-            ],
+            combinedLocalResults,
           ),
         });
         await this.#store.append(sessionId, [toolMessage]);
@@ -1577,12 +1747,7 @@ export class RuntimeAgent implements AgentRuntime {
               role: "tool",
               results: orderProviderToolResults(
                 response.toolCalls.map((call) => call.callId),
-                [
-                  ...skillExecution.results,
-                  ...localExecution.results,
-                  ...mcpExecution.results,
-                  ...subagentExecution.results,
-                ],
+                combinedLocalResults,
               ),
             },
           ],
@@ -1592,11 +1757,105 @@ export class RuntimeAgent implements AgentRuntime {
           toolRound + 1,
           publishOutput,
           publishSnapshot,
+          dataHandle,
         );
       }
 
+      let finalOutput = response.output;
+      let finalAssistantEvent: SessionEvent = assistantEvent;
+      if (
+        sessionStorageEnabled &&
+        this.#manifest.outputType === "json" &&
+        finalOutput !== undefined
+      ) {
+        try {
+          const { hydrated, resolvedCount } = await hydrateSessionRefs(
+            finalOutput,
+            dataHandle,
+            buildSessionEventRefFallback(previousEvents),
+          );
+          if (resolvedCount > 0) {
+            validateStructuredValue(
+              hydrated,
+              this.#manifest.outputSchema ?? {},
+              "outputSchema",
+            );
+            finalOutput = hydrated;
+            finalAssistantEvent = {
+              ...assistantEvent,
+              data: {
+                ...assistantEvent.data,
+                content: [{ type: "text", text: JSON.stringify(hydrated) }],
+                llmContent: assistantEvent.data.content,
+                parsedOutput: hydrated,
+              },
+            };
+            publishOutput?.(hydrated);
+          }
+        } catch (error) {
+          if (finalRefRetries < 1 && toolRound + 1 < MAX_ACTION_ROUNDS) {
+            const detail =
+              error instanceof Error ? error.message : String(error);
+            const correctionText = `Your JSON response could not be finalized because a session reference failed hydration or schema validation: ${detail}\nKeep using \`{ "ref": "session://..." }\` references (do NOT inline large arrays or objects). If a stored entry is an object wrapping an array or sub-field, append the JSON Pointer such as \`#/records\` or \`#/holdings\` and return the corrected JSON matching the schema.`;
+            const retryUserEvent = writer.create("message.created", {
+              role: "user",
+              content: correctionText,
+            });
+            await this.#store.append(sessionId, [assistantEvent, retryUserEvent]);
+            return this.#continue(
+              sessionId,
+              writer,
+              [
+                ...messages,
+                {
+                  role: "assistant",
+                  provider: this.#manifest.provider,
+                  content: response.content,
+                },
+                { role: "user", content: correctionText },
+              ],
+              capabilities,
+              [...previousEvents, assistantEvent, retryUserEvent],
+              variables,
+              toolRound + 1,
+              publishOutput,
+              publishSnapshot,
+              dataHandle,
+              finalRefRetries + 1,
+            );
+          }
+          throw error;
+        }
+      }
+
+      if (
+        finalOutput !== undefined &&
+        measureJsonBytes(finalOutput) >= SESSION_DATA_INLINE_STORE_BYTES
+      ) {
+        const outputKey = buildRunOutputStorageKey(writer.run);
+        const tieredFinal = await applyTieredPayloadStorage(
+          outputKey,
+          finalOutput,
+          dataHandle,
+        );
+        if (
+          tieredFinal.offloaded &&
+          finalAssistantEvent.data.llmContent === undefined
+        ) {
+          finalAssistantEvent = {
+            ...finalAssistantEvent,
+            data: {
+              ...finalAssistantEvent.data,
+              llmContent: [
+                { type: "text", text: JSON.stringify(tieredFinal.llmPayload) },
+              ],
+            },
+          };
+        }
+      }
+
       const completedEvents = [
-        assistantEvent,
+        finalAssistantEvent,
         writer.create("run.completed", {
           status: "completed",
           durationMs: elapsedRunDuration(previousEvents, writer.run),
@@ -1612,7 +1871,7 @@ export class RuntimeAgent implements AgentRuntime {
       return {
         sessionId,
         status: "completed",
-        output: response.output,
+        output: finalOutput,
         usage,
       };
     } catch (error) {
@@ -1870,6 +2129,7 @@ export class RuntimeAgent implements AgentRuntime {
     writer: SessionEventWriter,
     calls: ClientToolCall[],
     previousEvents: SessionEvent[],
+    dataHandle: SessionDataHandle,
   ): Promise<{
     events: SessionEvent[];
     results: ProviderToolResult[];
@@ -1905,9 +2165,21 @@ export class RuntimeAgent implements AgentRuntime {
         const existingContents = Array.isArray(existing.data.contents)
           ? existing.data.contents.filter(isMessageContent)
           : undefined;
+        const tieredExisting = await applyTieredPayloadStorage(
+          buildActionOutputStorageKey(
+            action.name,
+            resolveActionCallOrdinal(
+              [...previousEvents, ...events],
+              action.name,
+              call.callId,
+            ),
+          ),
+          existing.data.output ?? null,
+          dataHandle,
+        );
         results.push({
           callId: call.callId,
-          output: existing.data.output ?? null,
+          output: tieredExisting.llmPayload ?? null,
           ...(existingContents && existingContents.length > 0
             ? { contents: existingContents }
             : {}),
@@ -1916,10 +2188,41 @@ export class RuntimeAgent implements AgentRuntime {
       }
 
       const idempotencyKey = `${sessionId}:${call.callId}`;
+      let hydratedArguments: Record<string, unknown>;
+      try {
+        hydratedArguments = (
+          await hydrateSessionRefs(
+            call.arguments,
+            dataHandle,
+            buildSessionEventRefFallback(previousEvents),
+          )
+        ).hydrated;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const failed = writer.create("action.failed", {
+          callId: call.callId,
+          name: action.name,
+          sourceHash: action.sourceHash,
+          durationMs: 0,
+          error: {
+            code: "action_execution_failed",
+            message,
+          },
+        });
+        await this.#store.append(sessionId, [failed]);
+        events.push(failed);
+        results.push({
+          callId: call.callId,
+          output: { error: message },
+          isError: true,
+        });
+        continue;
+      }
+
       const requested = writer.create("action.requested", {
         callId: call.callId,
         name: action.name,
-        arguments: call.arguments,
+        arguments: hydratedArguments,
         sourceHash: action.sourceHash,
         idempotencyKey,
       });
@@ -1929,17 +2232,18 @@ export class RuntimeAgent implements AgentRuntime {
 
       try {
         validateStructuredValue(
-          call.arguments,
+          hydratedArguments,
           action.parameters,
           `action "${action.name}" parameters`,
         );
         const rawOutput = await executeLocalAction({
           action,
-          parameters: call.arguments,
+          parameters: hydratedArguments,
           configuration,
           sessionId,
           metadata,
           idempotencyKey,
+          storage: dataHandle,
         });
         const serializedOutput = ensureJsonSerializable(rawOutput);
         const { output, contents } = extractActionOutputAndContents(
@@ -1963,9 +2267,21 @@ export class RuntimeAgent implements AgentRuntime {
         });
         await this.#store.append(sessionId, [completed]);
         events.push(completed);
+        const tieredOutput = await applyTieredPayloadStorage(
+          buildActionOutputStorageKey(
+            action.name,
+            resolveActionCallOrdinal(
+              [...previousEvents, ...events],
+              action.name,
+              call.callId,
+            ),
+          ),
+          output ?? null,
+          dataHandle,
+        );
         results.push({
           callId: call.callId,
-          output: output ?? null,
+          output: tieredOutput.llmPayload ?? null,
           ...(contents ? { contents } : {}),
         });
       } catch (error) {
@@ -1998,7 +2314,8 @@ export class RuntimeAgent implements AgentRuntime {
     writer: SessionEventWriter,
     calls: ProviderToolCall[],
     previousEvents: SessionEvent[],
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    dataHandle: SessionDataHandle,
   ): Promise<{
     events: SessionEvent[];
     results: ProviderToolResult[];
@@ -2026,9 +2343,21 @@ export class RuntimeAgent implements AgentRuntime {
         const existingContents = Array.isArray(existing.data.contents)
           ? existing.data.contents.filter(isMessageContent)
           : undefined;
+        const tieredExisting = await applyTieredPayloadStorage(
+          buildActionOutputStorageKey(
+            call.name,
+            resolveActionCallOrdinal(
+              [...previousEvents, ...events],
+              call.name,
+              call.callId,
+            ),
+          ),
+          existing.data.output ?? null,
+          dataHandle,
+        );
         results.push({
           callId: call.callId,
-          output: existing.data.output ?? null,
+          output: tieredExisting.llmPayload ?? null,
           ...(existingContents && existingContents.length > 0
             ? { contents: existingContents }
             : {}),
@@ -2036,10 +2365,43 @@ export class RuntimeAgent implements AgentRuntime {
         continue;
       }
 
+      let hydratedArguments: Record<string, unknown>;
+      try {
+        hydratedArguments = (
+          await hydrateSessionRefs(
+            call.arguments,
+            dataHandle,
+            buildSessionEventRefFallback(previousEvents),
+          )
+        ).hydrated;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const failed = writer.create("action.failed", {
+          callId: call.callId,
+          name: call.name,
+          source: "mcp",
+          mcpServer: tool.serverKey,
+          mcpTool: tool.remoteName,
+          durationMs: 0,
+          error: {
+            code: "mcp_tool_error",
+            message,
+          },
+        });
+        await this.#store.append(sessionId, [failed]);
+        events.push(failed);
+        results.push({
+          callId: call.callId,
+          output: { error: message },
+          isError: true,
+        });
+        continue;
+      }
+
       const requested = writer.create("action.requested", {
         callId: call.callId,
         name: call.name,
-        arguments: call.arguments,
+        arguments: hydratedArguments,
         source: "mcp",
         mcpServer: tool.serverKey,
         mcpTool: tool.remoteName,
@@ -2051,13 +2413,13 @@ export class RuntimeAgent implements AgentRuntime {
 
       try {
         validateStructuredValue(
-          call.arguments,
+          hydratedArguments,
           tool.parameters,
           `MCP tool "${call.name}" parameters`,
         );
         const result = await this.#mcp.callTool(
           call.name,
-          call.arguments,
+          hydratedArguments,
           signal,
         );
         const serializedOutput = ensureJsonSerializable(result.output);
@@ -2103,9 +2465,21 @@ export class RuntimeAgent implements AgentRuntime {
         });
         await this.#store.append(sessionId, [completed]);
         events.push(completed);
+        const tieredOutput = await applyTieredPayloadStorage(
+          buildActionOutputStorageKey(
+            call.name,
+            resolveActionCallOrdinal(
+              [...previousEvents, ...events],
+              call.name,
+              call.callId,
+            ),
+          ),
+          output ?? null,
+          dataHandle,
+        );
         results.push({
           callId: call.callId,
-          output: output ?? null,
+          output: tieredOutput.llmPayload ?? null,
           ...(contents ? { contents } : {}),
         });
       } catch (error) {
@@ -2243,7 +2617,8 @@ export class RuntimeAgent implements AgentRuntime {
     writer: SessionEventWriter,
     calls: ProviderToolCall[],
     previousEvents: SessionEvent[],
-    publishSnapshot?: ExecutionSnapshotPublisher<unknown>,
+    publishSnapshot: ExecutionSnapshotPublisher<unknown> | undefined,
+    dataHandle: SessionDataHandle,
   ): Promise<{
     events: SessionEvent[];
     results: ProviderToolResult[];
@@ -2290,11 +2665,23 @@ export class RuntimeAgent implements AgentRuntime {
           run: () => Promise<RunResult>;
         };
 
+    const eventRefFallback = buildSessionEventRefFallback(previousEvents);
     const prepared = await Promise.all(
       calls.map(async (call): Promise<PreparedSubagentCall> => {
         try {
+          const hydratedCallArgs = (
+            await hydrateSessionRefs(
+              call.arguments,
+              dataHandle,
+              eventRefFallback,
+            )
+          ).hydrated;
+
           if (call.name === RUN_AGENT_TOOL_NAME) {
-            const agentName = requiredToolString(call.arguments.agent, "agent");
+            const agentName = requiredToolString(
+              hydratedCallArgs.agent,
+              "agent",
+            );
             const child = this.#subagents[agentName];
             if (!child) {
               throw new Error(`Unknown subagent "${agentName}".`);
@@ -2302,6 +2689,24 @@ export class RuntimeAgent implements AgentRuntime {
             const existing = previousSubagentCall(previousEvents, call.callId);
             if (existing) {
               const output = subagentToolOutput(existing);
+              if (
+                output.output !== undefined &&
+                typeof output.childSessionId === "string"
+              ) {
+                const tiered = await applyTieredPayloadStorage(
+                  buildSubagentOutputStorageKey(
+                    agentName,
+                    resolveSubagentCallOrdinal(
+                      previousEvents,
+                      agentName,
+                      output.childSessionId,
+                    ),
+                  ),
+                  output.output,
+                  dataHandle,
+                );
+                output.output = tiered.llmPayload;
+              }
               return {
                 kind: "immediate",
                 result: {
@@ -2312,9 +2717,9 @@ export class RuntimeAgent implements AgentRuntime {
               };
             }
             const rawDelegatedInput =
-              call.arguments.content !== undefined
-                ? call.arguments.content
-                : call.arguments.input;
+              hydratedCallArgs.content !== undefined
+                ? hydratedCallArgs.content
+                : hydratedCallArgs.input;
             const input = normalizeDelegatedInput(
               rawDelegatedInput,
               this.#projectRoot,
@@ -2342,23 +2747,27 @@ export class RuntimeAgent implements AgentRuntime {
               agentName,
               childSessionId,
               run: () =>
-                child.runAsChild(childSessionId, { content: input }, lineage)
-                  .result,
+                child.runAsChild(
+                  childSessionId,
+                  { content: input },
+                  lineage,
+                  dataHandle,
+                ).result,
             };
           }
 
           const childSessionId = requiredToolString(
-            call.arguments.sessionId,
+            hydratedCallArgs.sessionId,
             "sessionId",
           );
           const child = await this.#ownedChild(parentSessionId, childSessionId);
           if (call.name === INSPECT_AGENT_TOOL_NAME) {
             const options = {
-              ...(typeof call.arguments.page === "number"
-                ? { page: call.arguments.page }
+              ...(typeof hydratedCallArgs.page === "number"
+                ? { page: hydratedCallArgs.page }
                 : {}),
-              ...(typeof call.arguments.pageSize === "number"
-                ? { pageSize: Math.min(call.arguments.pageSize, 50) }
+              ...(typeof hydratedCallArgs.pageSize === "number"
+                ? { pageSize: Math.min(hydratedCallArgs.pageSize, 50) }
                 : {}),
             };
             return {
@@ -2375,11 +2784,11 @@ export class RuntimeAgent implements AgentRuntime {
 
           if (call.name === RESUME_AGENT_TOOL_NAME) {
             const rawDelegatedContent =
-              call.arguments.content !== undefined
-                ? call.arguments.content
-                : call.arguments.input;
+              hydratedCallArgs.content !== undefined
+                ? hydratedCallArgs.content
+                : hydratedCallArgs.input;
             const hasInput = rawDelegatedContent !== undefined;
-            const hasToolResults = Array.isArray(call.arguments.toolResults);
+            const hasToolResults = Array.isArray(hydratedCallArgs.toolResults);
             if (hasInput === hasToolResults) {
               throw new Error(
                 "resume_agent requires either content or toolResults, but not both.",
@@ -2410,7 +2819,7 @@ export class RuntimeAgent implements AgentRuntime {
                   input !== undefined
                     ? { content: input }
                     : {
-                        toolResults: call.arguments.toolResults as ToolResult[],
+                        toolResults: hydratedCallArgs.toolResults as ToolResult[],
                       },
                 ).result,
             };
@@ -2475,12 +2884,31 @@ export class RuntimeAgent implements AgentRuntime {
             ...childRunResultData(result, item.childSessionId),
           });
           finishEvents.push(childResult);
+          let llmSubagentOutput: unknown;
+          const hasCompletedOutput =
+            result.status === "completed" && result.output !== undefined;
+          if (hasCompletedOutput) {
+            const tiered = await applyTieredPayloadStorage(
+              buildSubagentOutputStorageKey(
+                item.agentName,
+                resolveSubagentCallOrdinal(
+                  [...previousEvents, ...startEvents, ...finishEvents],
+                  item.agentName,
+                  item.childSessionId,
+                ),
+              ),
+              result.output,
+              dataHandle,
+            );
+            llmSubagentOutput = tiered.llmPayload;
+          }
           return {
             callId: item.call.callId,
             output: {
               agent: item.agentName,
               childSessionId: item.childSessionId,
               ...result,
+              ...(hasCompletedOutput ? { output: llmSubagentOutput } : {}),
             },
             ...(result.status === "failed" ? { isError: true } : {}),
           };
@@ -2534,32 +2962,52 @@ export class RuntimeAgent implements AgentRuntime {
     };
   }
 
-  #assertValidToolCalls(
+  #partitionToolCalls(
     response: ProviderResponse,
     capabilities: string[],
     mcpTools: AvailableMcpTool[],
-  ): void {
+    sessionStorageEnabled = false,
+    availableToolNames: string[] = [],
+  ): {
+    validCalls: ProviderResponse["toolCalls"];
+    unknownResults: ProviderToolResult[];
+  } {
     const mcpToolNames = new Set(mcpTools.map((tool) => tool.name));
+    const hasSkills = Object.keys(this.#manifest.skills ?? {}).length > 0;
+    const hasSubagents = Object.keys(this.#subagents).length > 0;
+    const validCalls: ProviderResponse["toolCalls"] = [];
+    const unknownResults: ProviderToolResult[] = [];
+
     for (const call of response.toolCalls) {
-      if (call.name === LOAD_SKILL_TOOL_NAME) {
-        continue;
-      }
-      if (SUBAGENT_TOOL_NAMES.has(call.name) && Object.keys(this.#subagents).length > 0) {
-        continue;
-      }
-      if (mcpToolNames.has(call.name)) {
-        continue;
-      }
       const action = (this.#manifest.actions ?? {})[call.name];
-      if (
-        !action ||
-        (action.execution === "client" && !capabilities.includes(call.name))
-      ) {
-        throw new Error(
-          `Model requested unavailable action "${call.name}".`,
+      const isValid =
+        (call.name === LOAD_SKILL_TOOL_NAME && hasSkills) ||
+        (sessionStorageEnabled && SESSION_STORAGE_TOOL_NAMES.has(call.name)) ||
+        (SUBAGENT_TOOL_NAMES.has(call.name) && hasSubagents) ||
+        mcpToolNames.has(call.name) ||
+        Boolean(
+          action &&
+            (action.execution !== "client" || capabilities.includes(call.name)),
         );
+
+      if (isValid) {
+        validCalls.push(call);
+      } else {
+        const list =
+          availableToolNames.length > 0
+            ? availableToolNames.join(", ")
+            : "(none)";
+        unknownResults.push({
+          callId: call.callId,
+          isError: true,
+          output: {
+            error: `Tool "${call.name}" is not available. Use only one of the available tools: ${list}.`,
+          },
+        });
       }
     }
+
+    return { validCalls, unknownResults };
   }
 
   #validateToolResults(
@@ -3632,12 +4080,135 @@ function renderPrompt(
   );
 }
 
+function resolveActionCallOrdinal(
+  events: SessionEvent[],
+  actionName: string,
+  callId: string,
+): number {
+  const seen = new Set<string>();
+  for (const event of events) {
+    if (
+      event.type === "action.requested" ||
+      event.type === "action.completed"
+    ) {
+      if (
+        event.data.name === actionName &&
+        typeof event.data.callId === "string"
+      ) {
+        seen.add(event.data.callId);
+        if (event.data.callId === callId) {
+          return seen.size;
+        }
+      }
+    } else if (
+      event.type === "client_action.requested" &&
+      Array.isArray(event.data.calls)
+    ) {
+      for (const item of event.data.calls) {
+        if (
+          typeof item === "object" &&
+          item !== null &&
+          (item as { name?: unknown }).name === actionName &&
+          typeof (item as { callId?: unknown }).callId === "string"
+        ) {
+          const itemCallId = (item as { callId: string }).callId;
+          seen.add(itemCallId);
+          if (itemCallId === callId) {
+            return seen.size;
+          }
+        }
+      }
+    }
+  }
+  return seen.size + 1;
+}
+
+function resolveSubagentCallOrdinal(
+  events: SessionEvent[],
+  agentName: string,
+  childSessionId: string,
+): number {
+  const seen = new Set<string>();
+  for (const event of events) {
+    if (
+      event.type === "subagent.initiated" ||
+      event.type === "subagent.completed"
+    ) {
+      if (
+        event.data.agent === agentName &&
+        typeof event.data.sessionId === "string"
+      ) {
+        seen.add(event.data.sessionId);
+        if (event.data.sessionId === childSessionId) {
+          return seen.size;
+        }
+      }
+    }
+  }
+  return seen.size + 1;
+}
+
+function buildSessionEventRefFallback(
+  events: SessionEvent[],
+): SessionRefFallbackResolver {
+  const index = new Map<string, unknown>();
+  const actionOrdinals = new Map<string, Map<string, number>>();
+  const subagentOrdinals = new Map<string, Map<string, number>>();
+
+  for (const event of events) {
+    if (event.type === "action.completed") {
+      const name = typeof event.data.name === "string" ? event.data.name : "";
+      const callId =
+        typeof event.data.callId === "string" ? event.data.callId : "";
+      if (name && callId && event.data.output !== undefined) {
+        let map = actionOrdinals.get(name);
+        if (!map) {
+          map = new Map<string, number>();
+          actionOrdinals.set(name, map);
+        }
+        if (!map.has(callId)) {
+          map.set(callId, map.size + 1);
+        }
+        const ordinal = map.get(callId)!;
+        index.set(buildActionOutputStorageKey(name, ordinal), event.data.output);
+        index.set(buildActionOutputStorageKey(name, callId), event.data.output);
+      }
+    } else if (event.type === "subagent.completed") {
+      const agent =
+        typeof event.data.agent === "string" ? event.data.agent : "";
+      const childSessionId =
+        typeof event.data.sessionId === "string" ? event.data.sessionId : "";
+      if (agent && childSessionId && event.data.output !== undefined) {
+        let map = subagentOrdinals.get(agent);
+        if (!map) {
+          map = new Map<string, number>();
+          subagentOrdinals.set(agent, map);
+        }
+        if (!map.has(childSessionId)) {
+          map.set(childSessionId, map.size + 1);
+        }
+        const ordinal = map.get(childSessionId)!;
+        index.set(
+          buildSubagentOutputStorageKey(agent, ordinal),
+          event.data.output,
+        );
+        index.set(
+          buildSubagentOutputStorageKey(agent, childSessionId),
+          event.data.output,
+        );
+      }
+    }
+  }
+  return (key: string) => index.get(key);
+}
+
 function buildSystemPrompt(
   manifest: CompiledAgentManifest,
   events: SessionEvent[],
   variables: Record<string, string>,
   availableActionNames: string[],
   mcpTools: AvailableMcpTool[],
+  sessionStorageEntries?: SessionDataEntryMeta[],
 ): string {
   const sections = [renderPrompt(manifest.systemPrompt, variables)];
   if (availableActionNames.length > 0) {
@@ -3722,6 +4293,9 @@ function buildSystemPrompt(
       ].join("\n\n"),
     );
   }
+  if (sessionStorageEntries !== undefined) {
+    sections.push(buildSessionStoragePromptSection(sessionStorageEntries));
+  }
   return sections.join("\n\n");
 }
 
@@ -3730,6 +4304,7 @@ function assertUniqueProviderToolNames(
   mcpTools: AvailableMcpTool[],
   skillNames: string[],
   hasSubagents: boolean,
+  sessionStorageEnabled = false,
 ): void {
   const names = new Set(actionNames);
   const reserved = new Set<string>();
@@ -3741,6 +4316,11 @@ function assertUniqueProviderToolNames(
       reserved.add(name);
     }
   }
+  if (sessionStorageEnabled) {
+    for (const name of SESSION_STORAGE_TOOL_NAMES) {
+      reserved.add(name);
+    }
+  }
   for (const tool of mcpTools) {
     if (names.has(tool.name) || reserved.has(tool.name)) {
       throw new Error(
@@ -3749,6 +4329,80 @@ function assertUniqueProviderToolNames(
     }
     names.add(tool.name);
   }
+}
+
+async function prepareInputContentWithSessionStorage(
+  rawInputContent: AgentContentInput,
+  normalizedContent: MessageContent[],
+  runNumber: number,
+  dataHandle: SessionDataHandle,
+): Promise<MessageContent[]> {
+  if (!Array.isArray(rawInputContent)) {
+    return normalizedContent;
+  }
+
+  let largeBlockCount = 0;
+  for (const item of rawInputContent) {
+    if (
+      typeof item === "object" &&
+      item !== null &&
+      "type" in item &&
+      (item as { type?: unknown }).type === "json" &&
+      "data" in item &&
+      measureJsonBytes((item as { data?: unknown }).data) >=
+        SESSION_DATA_INLINE_STORE_BYTES
+    ) {
+      largeBlockCount += 1;
+    }
+  }
+  if (largeBlockCount === 0) {
+    return normalizedContent;
+  }
+
+  const prepared: MessageContent[] = [...normalizedContent];
+  let jsonCursor = 0;
+  for (
+    let index = 0;
+    index < rawInputContent.length && index < prepared.length;
+    index += 1
+  ) {
+    const rawItem = rawInputContent[index];
+    if (
+      typeof rawItem !== "object" ||
+      rawItem === null ||
+      !("type" in rawItem) ||
+      (rawItem as { type?: unknown }).type !== "json" ||
+      !("data" in rawItem)
+    ) {
+      continue;
+    }
+    const data = (rawItem as { data?: unknown }).data;
+    const sizeBytes = measureJsonBytes(data);
+    if (sizeBytes < SESSION_DATA_INLINE_STORE_BYTES) {
+      continue;
+    }
+    const key = buildRunInputStorageKey(
+      runNumber,
+      largeBlockCount > 1 ? jsonCursor : undefined,
+    );
+    jsonCursor += 1;
+    const tiered = await applyTieredPayloadStorage(key, data, dataHandle);
+    if (tiered.offloaded) {
+      prepared[index] = {
+        type: "text",
+        text: JSON.stringify(tiered.llmPayload, null, 2),
+      };
+    } else {
+      const currentBlock = prepared[index];
+      if (currentBlock?.type === "text") {
+        prepared[index] = {
+          type: "text",
+          text: `[Saved in session workspace at "session://${key}" (${sizeBytes} bytes) — reference inline with { "ref": "session://${key}" } instead of copying.]\n${currentBlock.text}`,
+        };
+      }
+    }
+  }
+  return prepared;
 }
 
 function loadedSkillNames(events: SessionEvent[]): Set<string> {

@@ -2,13 +2,28 @@ import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import type { SessionEvent, SessionStore } from "../types.js";
+import {
+  assertValidSessionDataKey,
+  buildEntryMeta,
+  cloneJsonValue,
+  resolvePathValue,
+  setPathValue,
+  splitStorageReference,
+} from "./session-data-store.js";
+import type {
+  SessionDataEntryMeta,
+  SessionDataPathResolution,
+  SessionDataStore,
+  SessionDataValueKind,
+} from "./session-data-store.js";
 
 const DEFAULT_DATABASE_FILE = "orcha-sqlite.db";
 const databases = new Map<string, SqliteDatabase>();
 
 interface SqliteStatement {
   all(...parameters: unknown[]): unknown[];
-  run(...parameters: unknown[]): unknown;
+  get?(...parameters: unknown[]): unknown;
+  run(...parameters: unknown[]): { changes?: number } | unknown;
 }
 
 interface SqliteDatabase {
@@ -233,10 +248,282 @@ function openDatabase(path: string): SqliteDatabase {
       primary key (agent_name, session_id)
     );
 
-    pragma user_version = 2;
+    create table if not exists session_storage (
+      agent_name text not null,
+      session_id text not null,
+      entry_key text not null,
+      kind text not null,
+      size_bytes integer not null,
+      top_level_keys text,
+      item_count integer,
+      value text not null,
+      updated_at text not null,
+      primary key (agent_name, session_id, entry_key)
+    );
+
+    create index if not exists idx_session_storage_agent_session
+      on session_storage (agent_name, session_id);
+
+    pragma user_version = 3;
   `);
   databases.set(path, database);
   return database;
+}
+
+interface SessionStorageMetaRow {
+  entry_key: string;
+  kind: SessionDataValueKind;
+  size_bytes: number;
+  top_level_keys: string | null;
+  item_count: number | null;
+  updated_at: string;
+}
+
+interface SessionStorageValueRow {
+  value: string;
+}
+
+export class NodeSqliteSessionDataStore implements SessionDataStore {
+  readonly databasePath: string;
+  readonly agentName: string;
+  readonly #database: SqliteDatabase;
+  readonly #cache = new Map<string, Map<string, unknown>>();
+
+  constructor(
+    directory = ".orcha/sessions",
+    projectRoot = process.cwd(),
+    agentName?: string,
+  ) {
+    if (!agentName?.trim()) {
+      throw new Error("Agent name is required for SQLite session storage.");
+    }
+    this.agentName = agentName;
+    this.databasePath = resolve(projectRoot, directory, DEFAULT_DATABASE_FILE);
+    this.#database = openDatabase(this.databasePath);
+  }
+
+  async get(sessionId: string, key: string): Promise<unknown | undefined> {
+    validateSessionId(sessionId);
+    const validKey = assertValidSessionDataKey(key);
+    const cached = this.#cache.get(sessionId);
+    if (cached?.has(validKey)) {
+      return cloneJsonValue(cached.get(validKey));
+    }
+    const rows = this.#database
+      .prepare(`
+        select value
+        from session_storage
+        where agent_name = ? and session_id = ? and entry_key = ?
+      `)
+      .all(this.agentName, sessionId, validKey) as SessionStorageValueRow[];
+    if (rows.length === 0) {
+      return undefined;
+    }
+    const parsed = JSON.parse(rows[0].value) as unknown;
+    this.#putCache(sessionId, validKey, parsed);
+    return cloneJsonValue(parsed);
+  }
+
+  async set(
+    sessionId: string,
+    key: string,
+    value: unknown,
+  ): Promise<SessionDataEntryMeta> {
+    validateSessionId(sessionId);
+    const validKey = assertValidSessionDataKey(key);
+    const cloned = cloneJsonValue(value === undefined ? null : value);
+    const serialized = JSON.stringify(cloned) ?? "null";
+    const sizeBytes = Buffer.byteLength(serialized, "utf8");
+    const updatedAt = new Date().toISOString();
+    const meta = buildEntryMeta(validKey, cloned, updatedAt, sizeBytes);
+
+    this.#database
+      .prepare(`
+        insert into session_storage (
+          agent_name,
+          session_id,
+          entry_key,
+          kind,
+          size_bytes,
+          top_level_keys,
+          item_count,
+          value,
+          updated_at
+        )
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        on conflict (agent_name, session_id, entry_key) do update set
+          kind = excluded.kind,
+          size_bytes = excluded.size_bytes,
+          top_level_keys = excluded.top_level_keys,
+          item_count = excluded.item_count,
+          value = excluded.value,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        this.agentName,
+        sessionId,
+        validKey,
+        meta.kind,
+        meta.sizeBytes,
+        meta.topLevelKeys ? JSON.stringify(meta.topLevelKeys) : null,
+        meta.itemCount ?? null,
+        serialized,
+        meta.updatedAt,
+      );
+
+    this.#putCache(sessionId, validKey, cloned);
+    return { ...meta };
+  }
+
+  async patch(
+    sessionId: string,
+    key: string,
+    path: string,
+    value: unknown,
+  ): Promise<SessionDataEntryMeta> {
+    validateSessionId(sessionId);
+    const validKey = assertValidSessionDataKey(key);
+
+    const selectStatement = this.#database.prepare(`
+      select value
+      from session_storage
+      where agent_name = ? and session_id = ? and entry_key = ?
+    `);
+    const upsertStatement = this.#database.prepare(`
+      insert into session_storage (
+        agent_name,
+        session_id,
+        entry_key,
+        kind,
+        size_bytes,
+        top_level_keys,
+        item_count,
+        value,
+        updated_at
+      )
+      values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      on conflict (agent_name, session_id, entry_key) do update set
+        kind = excluded.kind,
+        size_bytes = excluded.size_bytes,
+        top_level_keys = excluded.top_level_keys,
+        item_count = excluded.item_count,
+        value = excluded.value,
+        updated_at = excluded.updated_at
+    `);
+
+    const write = this.#database.transaction((): {
+      cloned: unknown;
+      meta: SessionDataEntryMeta;
+    } => {
+      const rows = selectStatement.all(
+        this.agentName,
+        sessionId,
+        validKey,
+      ) as SessionStorageValueRow[];
+      const existing =
+        rows.length > 0 ? (JSON.parse(rows[0].value) as unknown) : undefined;
+      const updated = setPathValue(existing, path, value);
+      const cloned = cloneJsonValue(updated === undefined ? null : updated);
+      const serialized = JSON.stringify(cloned) ?? "null";
+      const sizeBytes = Buffer.byteLength(serialized, "utf8");
+      const updatedAt = new Date().toISOString();
+      const meta = buildEntryMeta(validKey, cloned, updatedAt, sizeBytes);
+      upsertStatement.run(
+        this.agentName,
+        sessionId,
+        validKey,
+        meta.kind,
+        meta.sizeBytes,
+        meta.topLevelKeys ? JSON.stringify(meta.topLevelKeys) : null,
+        meta.itemCount ?? null,
+        serialized,
+        meta.updatedAt,
+      );
+      return { cloned, meta };
+    });
+
+    const { cloned, meta } = write();
+    this.#putCache(sessionId, validKey, cloned);
+    return { ...meta };
+  }
+
+  async delete(sessionId: string, key: string): Promise<boolean> {
+    validateSessionId(sessionId);
+    const validKey = assertValidSessionDataKey(key);
+    const bucket = this.#cache.get(sessionId);
+    bucket?.delete(validKey);
+    if (bucket && bucket.size === 0) {
+      this.#cache.delete(sessionId);
+    }
+    const result = this.#database
+      .prepare(`
+        delete from session_storage
+        where agent_name = ? and session_id = ? and entry_key = ?
+      `)
+      .run(this.agentName, sessionId, validKey) as { changes?: number };
+    return (result?.changes ?? 0) > 0;
+  }
+
+  async list(sessionId: string): Promise<SessionDataEntryMeta[]> {
+    validateSessionId(sessionId);
+    const rows = this.#database
+      .prepare(`
+        select entry_key, kind, size_bytes, top_level_keys, item_count, updated_at
+        from session_storage
+        where agent_name = ? and session_id = ?
+        order by updated_at asc, entry_key asc
+      `)
+      .all(this.agentName, sessionId) as SessionStorageMetaRow[];
+
+    return rows.map((row) => ({
+      key: row.entry_key,
+      kind: row.kind,
+      sizeBytes: row.size_bytes,
+      ...(row.top_level_keys
+        ? { topLevelKeys: JSON.parse(row.top_level_keys) as string[] }
+        : {}),
+      ...(row.item_count !== null ? { itemCount: row.item_count } : {}),
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  async resolvePath(
+    sessionId: string,
+    refPath: string,
+  ): Promise<SessionDataPathResolution> {
+    const { key, subPath } = splitStorageReference(refPath);
+    const root = await this.get(sessionId, key);
+    if (root === undefined) {
+      return { found: false, value: undefined, key, subPath };
+    }
+    const resolved = resolvePathValue(root, subPath);
+    return {
+      found: resolved.found,
+      value: resolved.found ? cloneJsonValue(resolved.value) : undefined,
+      key,
+      subPath,
+    };
+  }
+
+  async clear(sessionId: string): Promise<void> {
+    validateSessionId(sessionId);
+    this.#cache.delete(sessionId);
+    this.#database
+      .prepare(`
+        delete from session_storage
+        where agent_name = ? and session_id = ?
+      `)
+      .run(this.agentName, sessionId);
+  }
+
+  #putCache(sessionId: string, key: string, value: unknown): void {
+    let bucket = this.#cache.get(sessionId);
+    if (!bucket) {
+      bucket = new Map();
+      this.#cache.set(sessionId, bucket);
+    }
+    bucket.set(key, value);
+  }
 }
 
 function loadDatabaseConstructor(): SqliteDatabaseConstructor {

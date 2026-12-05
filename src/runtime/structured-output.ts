@@ -123,7 +123,13 @@ export function parseStructuredOutput(
   }
 
   const errors: string[] = [];
-  validateSchemaValue(value, schema, "$", errors);
+  validateSchemaValue(
+    value,
+    schema,
+    "$",
+    errors,
+    schemaAllowsSessionRefs(schema),
+  );
   if (errors.length > 0) {
     throw new StructuredOutputError(
       `Value failed outputSchema: ${errors.join("; ")}`,
@@ -139,13 +145,40 @@ export function parseStructuredOutput(
   return value;
 }
 
+const SESSION_REF_SCHEMA_SYMBOL = Symbol.for("orchajs.sessionRefSchema");
+
+function isSessionRefPlaceholder(value: unknown): boolean {
+  if (!isObject(value)) {
+    return false;
+  }
+  const keys = Object.keys(value);
+  return (
+    keys.length === 1 &&
+    keys[0] === "ref" &&
+    typeof value.ref === "string" &&
+    value.ref.trim().startsWith("session://")
+  );
+}
+
+function schemaAllowsSessionRefs(schema: Record<string, unknown>): boolean {
+  return (
+    (schema as Record<PropertyKey, unknown>)[SESSION_REF_SCHEMA_SYMBOL] === true
+  );
+}
+
 export function validateStructuredValue(
   value: unknown,
   schema: Record<string, unknown>,
   label = "outputSchema",
 ): void {
   const errors: string[] = [];
-  validateSchemaValue(value, schema, "$", errors);
+  validateSchemaValue(
+    value,
+    schema,
+    "$",
+    errors,
+    schemaAllowsSessionRefs(schema),
+  );
   if (errors.length > 0) {
     throw new Error(`Value failed ${label}: ${errors.join("; ")}`);
   }
@@ -174,27 +207,48 @@ function extractJsonCandidate(text: string): string | undefined {
     // Continue with fenced/balanced extraction.
   }
 
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i)?.[1];
-  if (fenced) {
-    return fenced.trim();
+  for (const match of trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi)) {
+    const candidate = match[1]?.trim();
+    if (!candidate) continue;
+    try {
+      JSON.parse(candidate);
+      return candidate;
+    } catch {
+      // Keep scanning in case an earlier fenced block was not JSON.
+    }
   }
 
-  const starts = [trimmed.indexOf("{"), trimmed.indexOf("[")].filter(
-    (index) => index >= 0,
-  );
-  if (starts.length === 0) {
-    return undefined;
+  let firstBalanced: string | undefined;
+  for (let start = 0; start < trimmed.length; start += 1) {
+    const opening = trimmed[start];
+    if (opening !== "{" && opening !== "[") {
+      continue;
+    }
+    const candidate = extractBalancedSlice(trimmed, start);
+    if (!candidate) {
+      continue;
+    }
+    firstBalanced ??= candidate;
+    try {
+      JSON.parse(candidate);
+      return candidate;
+    } catch {
+      // Skip prose brackets like "[RESUMED]" or "[Note]" and keep scanning.
+    }
   }
 
-  const start = Math.min(...starts);
-  const opening = trimmed[start];
+  return firstBalanced;
+}
+
+function extractBalancedSlice(text: string, start: number): string | undefined {
+  const opening = text[start];
   const closing = opening === "{" ? "}" : "]";
   let depth = 0;
   let inString = false;
   let escaped = false;
 
-  for (let index = start; index < trimmed.length; index += 1) {
-    const character = trimmed[index];
+  for (let index = start; index < text.length; index += 1) {
+    const character = text[index];
     if (inString) {
       if (escaped) {
         escaped = false;
@@ -212,7 +266,7 @@ function extractJsonCandidate(text: string): string | undefined {
     } else if (character === closing) {
       depth -= 1;
       if (depth === 0) {
-        return trimmed.slice(start, index + 1);
+        return text.slice(start, index + 1);
       }
     }
   }
@@ -225,7 +279,53 @@ function validateSchemaValue(
   schema: Record<string, unknown>,
   path: string,
   errors: string[],
+  allowSessionRefs = false,
 ): void {
+  if (allowSessionRefs && isSessionRefPlaceholder(value)) {
+    return;
+  }
+
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
+    const branchErrors: string[][] = [];
+    for (const candidate of schema.anyOf) {
+      if (!isObject(candidate)) continue;
+      const candidateErrors: string[] = [];
+      validateSchemaValue(value, candidate, path, candidateErrors, allowSessionRefs);
+      if (candidateErrors.length === 0) {
+        return;
+      }
+      branchErrors.push(candidateErrors);
+    }
+    if (branchErrors.length > 0) {
+      errors.push(...branchErrors[0]);
+      return;
+    }
+  }
+
+  if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
+    const branchErrors: string[][] = [];
+    let matched = 0;
+    for (const candidate of schema.oneOf) {
+      if (!isObject(candidate)) continue;
+      const candidateErrors: string[] = [];
+      validateSchemaValue(value, candidate, path, candidateErrors, allowSessionRefs);
+      if (candidateErrors.length === 0) {
+        matched += 1;
+      } else {
+        branchErrors.push(candidateErrors);
+      }
+    }
+    if (matched === 1) {
+      return;
+    }
+    if (matched === 0 && branchErrors.length > 0) {
+      errors.push(...branchErrors[0]);
+      return;
+    }
+    errors.push(`${path} matched multiple oneOf schemas`);
+    return;
+  }
+
   if (Array.isArray(schema.enum) && !schema.enum.some((item) => item === value)) {
     errors.push(`${path} is not an allowed enum value`);
     return;
@@ -251,7 +351,13 @@ function validateSchemaValue(
     for (const [key, childValue] of Object.entries(value)) {
       const childSchema = properties[key];
       if (isObject(childSchema)) {
-        validateSchemaValue(childValue, childSchema, `${path}.${key}`, errors);
+        validateSchemaValue(
+          childValue,
+          childSchema,
+          `${path}.${key}`,
+          errors,
+          allowSessionRefs,
+        );
       } else if (schema.additionalProperties === false) {
         errors.push(`${path}.${key} is not allowed`);
       }
@@ -260,7 +366,13 @@ function validateSchemaValue(
 
   if (type === "array" && Array.isArray(value) && isObject(schema.items)) {
     value.forEach((item, index) =>
-      validateSchemaValue(item, schema.items as Record<string, unknown>, `${path}[${index}]`, errors),
+      validateSchemaValue(
+        item,
+        schema.items as Record<string, unknown>,
+        `${path}[${index}]`,
+        errors,
+        allowSessionRefs,
+      ),
     );
   }
 }

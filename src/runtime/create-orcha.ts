@@ -13,6 +13,8 @@ import {
   resolveOpenTelemetryClient,
 } from "../telemetry/open-telemetry.js";
 import type { RuntimePlatform } from "./platform.js";
+import { MemorySessionDataStore } from "../storage/session-data-store.js";
+import type { SessionDataStore } from "../storage/session-data-store.js";
 import type {
   AgentRuntime,
   CompiledAgentManifest,
@@ -191,7 +193,16 @@ class OrchaRuntimeCore implements Orcha {
       manifest: CompiledAgentManifest,
       delegatedOnly: boolean,
       ancestry: Set<string>,
+      sharedDataStore?: SessionDataStore,
     ): RuntimeAgent => {
+      const dataStore =
+        sharedDataStore ??
+        this.#platform.createSessionDataStore?.({
+          configuration,
+          projectRoot,
+          manifest,
+        }) ??
+        new MemorySessionDataStore();
       const subagents = Object.fromEntries(
         Object.entries(manifest.subagents ?? {}).map(
           ([subagentName, subagentManifest]) => {
@@ -204,7 +215,12 @@ class OrchaRuntimeCore implements Orcha {
             nextAncestry.add(subagentName);
             return [
               subagentName,
-              createRuntimeAgent(subagentManifest, true, nextAncestry),
+              createRuntimeAgent(
+                subagentManifest,
+                true,
+                nextAncestry,
+                dataStore,
+              ),
             ];
           },
         ),
@@ -213,6 +229,7 @@ class OrchaRuntimeCore implements Orcha {
         manifest,
         configuration: runtimeConfiguration,
         store: createRuntimeStore(manifest),
+        dataStore,
         activeSessions: this.#activeSessions,
         sessionControls: this.#sessionControls,
         generateProviderResponse,

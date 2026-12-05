@@ -1,8 +1,24 @@
 import type { SessionEvent, SessionStore } from "../types.js";
+import {
+  assertValidSessionDataKey,
+  buildEntryMeta,
+  cloneJsonValue,
+  measureJsonBytes,
+  resolvePathValue,
+  setPathValue,
+  splitStorageReference,
+} from "./session-data-store.js";
+import type {
+  SessionDataEntryMeta,
+  SessionDataPathResolution,
+  SessionDataStore,
+  SessionDataValueKind,
+} from "./session-data-store.js";
 
-const DATABASE_VERSION = 3;
+const DATABASE_VERSION = 4;
 const EVENT_STORE = "events";
 const CLOUD_ACK_STORE = "cloud-acknowledgements";
+const SESSION_STORAGE_STORE = "session-storage";
 const SESSION_SEQUENCE_INDEX = "session-sequence";
 
 interface StoredEvent {
@@ -11,6 +27,19 @@ interface StoredEvent {
   sessionId: string;
   sequence: number;
   event: SessionEvent;
+}
+
+interface StoredSessionDataRecord {
+  id: string;
+  namespace: string;
+  sessionId: string;
+  key: string;
+  kind: SessionDataValueKind;
+  sizeBytes: number;
+  topLevelKeys?: string[];
+  itemCount?: number;
+  updatedAt: string;
+  value: unknown;
 }
 
 export class BrowserIndexedDbSessionStore implements SessionStore {
@@ -164,40 +193,277 @@ export class BrowserIndexedDbSessionStore implements SessionStore {
   }
 
   #open(): Promise<IDBDatabase> {
-    if (typeof indexedDB === "undefined") {
-      throw new Error("IndexedDB is unavailable in this runtime.");
+    return openOrchaIndexedDb(this.#databaseName);
+  }
+}
+
+export class BrowserIndexedDbSessionDataStore implements SessionDataStore {
+  readonly #databaseName: string;
+  readonly #namespace: string;
+  readonly #cache = new Map<string, Map<string, unknown>>();
+  readonly #queues = new Map<string, Promise<unknown>>();
+
+  constructor(namespace: string, databaseName = "orchajs") {
+    this.#namespace = namespace;
+    this.#databaseName = databaseName;
+  }
+
+  async get(sessionId: string, key: string): Promise<unknown | undefined> {
+    const validKey = assertValidSessionDataKey(key);
+    const cached = this.#cache.get(sessionId);
+    if (cached?.has(validKey)) {
+      return cloneJsonValue(cached.get(validKey));
     }
-    return new Promise((resolve, reject) => {
-      const openRequest = indexedDB.open(this.#databaseName, DATABASE_VERSION);
-      openRequest.onupgradeneeded = () => {
-        const database = openRequest.result;
-        let eventStore: IDBObjectStore;
-        if (!database.objectStoreNames.contains(EVENT_STORE)) {
-          eventStore = database.createObjectStore(EVENT_STORE, {
-            keyPath: "id",
-          });
-          eventStore.createIndex("session", ["namespace", "sessionId"]);
-          eventStore.createIndex("namespace", "namespace");
-        } else {
-          eventStore = openRequest.transaction!.objectStore(EVENT_STORE);
-        }
-        if (!eventStore.indexNames.contains(SESSION_SEQUENCE_INDEX)) {
-          eventStore.createIndex(SESSION_SEQUENCE_INDEX, [
-            "namespace",
-            "sessionId",
-            "sequence",
-          ]);
-        }
-        if (!database.objectStoreNames.contains(CLOUD_ACK_STORE)) {
-          database.createObjectStore(CLOUD_ACK_STORE);
-        }
+    const database = await openOrchaIndexedDb(this.#databaseName);
+    const transaction = database.transaction(SESSION_STORAGE_STORE, "readonly");
+    const record = (await request(
+      transaction
+        .objectStore(SESSION_STORAGE_STORE)
+        .get(storageRecordId(this.#namespace, sessionId, validKey)),
+    )) as StoredSessionDataRecord | undefined;
+    if (!record) {
+      return undefined;
+    }
+    this.#putCache(sessionId, validKey, record.value);
+    return cloneJsonValue(record.value);
+  }
+
+  async set(
+    sessionId: string,
+    key: string,
+    value: unknown,
+  ): Promise<SessionDataEntryMeta> {
+    const validKey = assertValidSessionDataKey(key);
+    return this.#enqueue(sessionId, async () => {
+      const cloned = cloneJsonValue(value === undefined ? null : value);
+      const sizeBytes = measureJsonBytes(cloned);
+      const updatedAt = new Date().toISOString();
+      const meta = buildEntryMeta(validKey, cloned, updatedAt, sizeBytes);
+      const record: StoredSessionDataRecord = {
+        id: storageRecordId(this.#namespace, sessionId, validKey),
+        namespace: this.#namespace,
+        sessionId,
+        key: validKey,
+        kind: meta.kind,
+        sizeBytes: meta.sizeBytes,
+        ...(meta.topLevelKeys ? { topLevelKeys: meta.topLevelKeys } : {}),
+        ...(meta.itemCount !== undefined ? { itemCount: meta.itemCount } : {}),
+        updatedAt: meta.updatedAt,
+        value: cloned,
       };
-      openRequest.onsuccess = () => resolve(openRequest.result);
-      openRequest.onerror = () => reject(openRequest.error);
-      openRequest.onblocked = () =>
-        reject(new Error("Opening the Orcha IndexedDB database was blocked."));
+      const database = await openOrchaIndexedDb(this.#databaseName);
+      const transaction = database.transaction(
+        SESSION_STORAGE_STORE,
+        "readwrite",
+      );
+      transaction.objectStore(SESSION_STORAGE_STORE).put(record);
+      await transactionComplete(transaction);
+      this.#putCache(sessionId, validKey, cloned);
+      return { ...meta };
     });
   }
+
+  async patch(
+    sessionId: string,
+    key: string,
+    path: string,
+    value: unknown,
+  ): Promise<SessionDataEntryMeta> {
+    const validKey = assertValidSessionDataKey(key);
+    return this.#enqueue(sessionId, async () => {
+      const database = await openOrchaIndexedDb(this.#databaseName);
+      const transaction = database.transaction(
+        SESSION_STORAGE_STORE,
+        "readwrite",
+      );
+      const store = transaction.objectStore(SESSION_STORAGE_STORE);
+      const recordId = storageRecordId(this.#namespace, sessionId, validKey);
+      const existing = (await request(store.get(recordId))) as
+        | StoredSessionDataRecord
+        | undefined;
+      const updated = setPathValue(existing?.value, path, value);
+      const cloned = cloneJsonValue(updated === undefined ? null : updated);
+      const sizeBytes = measureJsonBytes(cloned);
+      const updatedAt = new Date().toISOString();
+      const meta = buildEntryMeta(validKey, cloned, updatedAt, sizeBytes);
+      const record: StoredSessionDataRecord = {
+        id: recordId,
+        namespace: this.#namespace,
+        sessionId,
+        key: validKey,
+        kind: meta.kind,
+        sizeBytes: meta.sizeBytes,
+        ...(meta.topLevelKeys ? { topLevelKeys: meta.topLevelKeys } : {}),
+        ...(meta.itemCount !== undefined ? { itemCount: meta.itemCount } : {}),
+        updatedAt: meta.updatedAt,
+        value: cloned,
+      };
+      store.put(record);
+      await transactionComplete(transaction);
+      this.#putCache(sessionId, validKey, cloned);
+      return { ...meta };
+    });
+  }
+
+  async delete(sessionId: string, key: string): Promise<boolean> {
+    const validKey = assertValidSessionDataKey(key);
+    return this.#enqueue(sessionId, async () => {
+      const bucket = this.#cache.get(sessionId);
+      bucket?.delete(validKey);
+      if (bucket && bucket.size === 0) {
+        this.#cache.delete(sessionId);
+      }
+      const database = await openOrchaIndexedDb(this.#databaseName);
+      const transaction = database.transaction(
+        SESSION_STORAGE_STORE,
+        "readwrite",
+      );
+      const store = transaction.objectStore(SESSION_STORAGE_STORE);
+      const recordId = storageRecordId(this.#namespace, sessionId, validKey);
+      const existing = await request(store.getKey(recordId));
+      if (existing === undefined) {
+        await transactionComplete(transaction);
+        return false;
+      }
+      store.delete(recordId);
+      await transactionComplete(transaction);
+      return true;
+    });
+  }
+
+  async list(sessionId: string): Promise<SessionDataEntryMeta[]> {
+    const database = await openOrchaIndexedDb(this.#databaseName);
+    const transaction = database.transaction(SESSION_STORAGE_STORE, "readonly");
+    const index = transaction
+      .objectStore(SESSION_STORAGE_STORE)
+      .index("session");
+    const records = (await request(
+      index.getAll(IDBKeyRange.only([this.#namespace, sessionId])),
+    )) as StoredSessionDataRecord[];
+    return records
+      .map((record) => ({
+        key: record.key,
+        kind: record.kind,
+        sizeBytes: record.sizeBytes,
+        ...(record.topLevelKeys ? { topLevelKeys: [...record.topLevelKeys] } : {}),
+        ...(record.itemCount !== undefined ? { itemCount: record.itemCount } : {}),
+        updatedAt: record.updatedAt,
+      }))
+      .sort(
+        (left, right) =>
+          left.updatedAt.localeCompare(right.updatedAt) ||
+          left.key.localeCompare(right.key),
+      );
+  }
+
+  async resolvePath(
+    sessionId: string,
+    refPath: string,
+  ): Promise<SessionDataPathResolution> {
+    const { key, subPath } = splitStorageReference(refPath);
+    const root = await this.get(sessionId, key);
+    if (root === undefined) {
+      return { found: false, value: undefined, key, subPath };
+    }
+    const resolved = resolvePathValue(root, subPath);
+    return {
+      found: resolved.found,
+      value: resolved.found ? cloneJsonValue(resolved.value) : undefined,
+      key,
+      subPath,
+    };
+  }
+
+  async clear(sessionId: string): Promise<void> {
+    return this.#enqueue(sessionId, async () => {
+      this.#cache.delete(sessionId);
+      const database = await openOrchaIndexedDb(this.#databaseName);
+      const transaction = database.transaction(
+        SESSION_STORAGE_STORE,
+        "readwrite",
+      );
+      const store = transaction.objectStore(SESSION_STORAGE_STORE);
+      const index = store.index("session");
+      const keys = await request(
+        index.getAllKeys(IDBKeyRange.only([this.#namespace, sessionId])),
+      );
+      for (const recordKey of keys) {
+        store.delete(recordKey);
+      }
+      await transactionComplete(transaction);
+    });
+  }
+
+  #putCache(sessionId: string, key: string, value: unknown): void {
+    let bucket = this.#cache.get(sessionId);
+    if (!bucket) {
+      bucket = new Map();
+      this.#cache.set(sessionId, bucket);
+    }
+    bucket.set(key, value);
+  }
+
+  #enqueue<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.#queues.get(sessionId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(task);
+    const tracked = next.finally(() => {
+      if (this.#queues.get(sessionId) === tracked) {
+        this.#queues.delete(sessionId);
+      }
+    });
+    this.#queues.set(sessionId, tracked);
+    return next;
+  }
+}
+
+function openOrchaIndexedDb(databaseName: string): Promise<IDBDatabase> {
+  if (typeof indexedDB === "undefined") {
+    throw new Error("IndexedDB is unavailable in this runtime.");
+  }
+  return new Promise((resolve, reject) => {
+    const openRequest = indexedDB.open(databaseName, DATABASE_VERSION);
+    openRequest.onupgradeneeded = () => {
+      const database = openRequest.result;
+      let eventStore: IDBObjectStore;
+      if (!database.objectStoreNames.contains(EVENT_STORE)) {
+        eventStore = database.createObjectStore(EVENT_STORE, {
+          keyPath: "id",
+        });
+        eventStore.createIndex("session", ["namespace", "sessionId"]);
+        eventStore.createIndex("namespace", "namespace");
+      } else {
+        eventStore = openRequest.transaction!.objectStore(EVENT_STORE);
+      }
+      if (!eventStore.indexNames.contains(SESSION_SEQUENCE_INDEX)) {
+        eventStore.createIndex(SESSION_SEQUENCE_INDEX, [
+          "namespace",
+          "sessionId",
+          "sequence",
+        ]);
+      }
+      if (!database.objectStoreNames.contains(CLOUD_ACK_STORE)) {
+        database.createObjectStore(CLOUD_ACK_STORE);
+      }
+      if (!database.objectStoreNames.contains(SESSION_STORAGE_STORE)) {
+        const storageStore = database.createObjectStore(SESSION_STORAGE_STORE, {
+          keyPath: "id",
+        });
+        storageStore.createIndex("session", ["namespace", "sessionId"]);
+      }
+    };
+    openRequest.onsuccess = () => resolve(openRequest.result);
+    openRequest.onerror = () => reject(openRequest.error);
+    openRequest.onblocked = () =>
+      reject(new Error("Opening the Orcha IndexedDB database was blocked."));
+  });
+}
+
+function storageRecordId(
+  namespace: string,
+  sessionId: string,
+  key: string,
+): string {
+  return `${namespace}\u0000${sessionId}\u0000${key}`;
 }
 
 function acknowledgementId(namespace: string, sessionId: string): string {

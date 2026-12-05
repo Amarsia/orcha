@@ -1,4 +1,18 @@
 import type { SessionEvent, SessionStore } from "../types.js";
+import {
+  assertValidSessionDataKey,
+  buildEntryMeta,
+  cloneJsonValue,
+  measureJsonBytes,
+  resolvePathValue,
+  setPathValue,
+  splitStorageReference,
+} from "./session-data-store.js";
+import type {
+  SessionDataEntryMeta,
+  SessionDataPathResolution,
+  SessionDataStore,
+} from "./session-data-store.js";
 
 interface AsyncStorageDriver {
   getItem(key: string): Promise<string | null>;
@@ -423,4 +437,211 @@ function parseTailIndex(contents: string): TailIndex {
     throw new Error("Invalid React Native tail index.");
   }
   return value as TailIndex;
+}
+
+export class ReactNativeSessionDataStore implements SessionDataStore {
+  readonly #namespace: string;
+  readonly #cache = new Map<string, Map<string, unknown>>();
+  readonly #queues = new Map<string, Promise<unknown>>();
+
+  constructor(namespace: string) {
+    this.#namespace = namespace;
+  }
+
+  async get(sessionId: string, key: string): Promise<unknown | undefined> {
+    const validKey = assertValidSessionDataKey(key);
+    const cached = this.#cache.get(sessionId);
+    if (cached?.has(validKey)) {
+      return cloneJsonValue(cached.get(validKey));
+    }
+    const storage = await getAsyncStorage();
+    const raw = await storage.getItem(this.#entryKey(sessionId, validKey));
+    if (raw === null) {
+      return undefined;
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    this.#putCache(sessionId, validKey, parsed);
+    return cloneJsonValue(parsed);
+  }
+
+  async set(
+    sessionId: string,
+    key: string,
+    value: unknown,
+  ): Promise<SessionDataEntryMeta> {
+    const validKey = assertValidSessionDataKey(key);
+    return this.#enqueue(sessionId, async () => {
+      const storage = await getAsyncStorage();
+      const cloned = cloneJsonValue(value === undefined ? null : value);
+      const serialized = JSON.stringify(cloned) ?? "null";
+      const sizeBytes = measureJsonBytes(cloned);
+      const updatedAt = new Date().toISOString();
+      const meta = buildEntryMeta(validKey, cloned, updatedAt, sizeBytes);
+
+      const index = await this.#readIndex(storage, sessionId);
+      index[validKey] = meta;
+      await storage.multiSet([
+        [this.#entryKey(sessionId, validKey), serialized],
+        [this.#indexKey(sessionId), JSON.stringify(index)],
+      ]);
+
+      this.#putCache(sessionId, validKey, cloned);
+      return { ...meta };
+    });
+  }
+
+  async patch(
+    sessionId: string,
+    key: string,
+    path: string,
+    value: unknown,
+  ): Promise<SessionDataEntryMeta> {
+    const validKey = assertValidSessionDataKey(key);
+    return this.#enqueue(sessionId, async () => {
+      const storage = await getAsyncStorage();
+      const raw = await storage.getItem(this.#entryKey(sessionId, validKey));
+      const existing = raw !== null ? (JSON.parse(raw) as unknown) : undefined;
+      const updated = setPathValue(existing, path, value);
+      const cloned = cloneJsonValue(updated === undefined ? null : updated);
+      const serialized = JSON.stringify(cloned) ?? "null";
+      const sizeBytes = measureJsonBytes(cloned);
+      const updatedAt = new Date().toISOString();
+      const meta = buildEntryMeta(validKey, cloned, updatedAt, sizeBytes);
+
+      const index = await this.#readIndex(storage, sessionId);
+      index[validKey] = meta;
+      await storage.multiSet([
+        [this.#entryKey(sessionId, validKey), serialized],
+        [this.#indexKey(sessionId), JSON.stringify(index)],
+      ]);
+
+      this.#putCache(sessionId, validKey, cloned);
+      return { ...meta };
+    });
+  }
+
+  async delete(sessionId: string, key: string): Promise<boolean> {
+    const validKey = assertValidSessionDataKey(key);
+    return this.#enqueue(sessionId, async () => {
+      const storage = await getAsyncStorage();
+      const bucket = this.#cache.get(sessionId);
+      bucket?.delete(validKey);
+      if (bucket && bucket.size === 0) {
+        this.#cache.delete(sessionId);
+      }
+      const index = await this.#readIndex(storage, sessionId);
+      const existedInIndex = Object.prototype.hasOwnProperty.call(
+        index,
+        validKey,
+      );
+      const entryKey = this.#entryKey(sessionId, validKey);
+      const existedInStore =
+        existedInIndex || (await storage.getItem(entryKey)) !== null;
+      if (!existedInStore) {
+        return false;
+      }
+      delete index[validKey];
+      await storage.removeItem(entryKey);
+      if (Object.keys(index).length === 0) {
+        await storage.removeItem(this.#indexKey(sessionId));
+      } else {
+        await storage.setItem(this.#indexKey(sessionId), JSON.stringify(index));
+      }
+      return true;
+    });
+  }
+
+  async list(sessionId: string): Promise<SessionDataEntryMeta[]> {
+    const storage = await getAsyncStorage();
+    const index = await this.#readIndex(storage, sessionId);
+    return Object.values(index)
+      .map((meta) => ({
+        ...meta,
+        ...(meta.topLevelKeys ? { topLevelKeys: [...meta.topLevelKeys] } : {}),
+      }))
+      .sort(
+        (left, right) =>
+          left.updatedAt.localeCompare(right.updatedAt) ||
+          left.key.localeCompare(right.key),
+      );
+  }
+
+  async resolvePath(
+    sessionId: string,
+    refPath: string,
+  ): Promise<SessionDataPathResolution> {
+    const { key, subPath } = splitStorageReference(refPath);
+    const root = await this.get(sessionId, key);
+    if (root === undefined) {
+      return { found: false, value: undefined, key, subPath };
+    }
+    const resolved = resolvePathValue(root, subPath);
+    return {
+      found: resolved.found,
+      value: resolved.found ? cloneJsonValue(resolved.value) : undefined,
+      key,
+      subPath,
+    };
+  }
+
+  async clear(sessionId: string): Promise<void> {
+    return this.#enqueue(sessionId, async () => {
+      const storage = await getAsyncStorage();
+      this.#cache.delete(sessionId);
+      const index = await this.#readIndex(storage, sessionId);
+      const keys = Object.keys(index);
+      for (const entryKey of keys) {
+        await storage.removeItem(this.#entryKey(sessionId, entryKey));
+      }
+      await storage.removeItem(this.#indexKey(sessionId));
+    });
+  }
+
+  async #readIndex(
+    storage: AsyncStorageDriver,
+    sessionId: string,
+  ): Promise<Record<string, SessionDataEntryMeta>> {
+    const raw = await storage.getItem(this.#indexKey(sessionId));
+    if (!raw) {
+      return {};
+    }
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, SessionDataEntryMeta>;
+      }
+    } catch {
+      // Recover gracefully from a corrupt index.
+    }
+    return {};
+  }
+
+  #entryKey(sessionId: string, key: string): string {
+    return `orcha:storage:${this.#namespace}:${sessionId}:${encodeURIComponent(key)}`;
+  }
+
+  #indexKey(sessionId: string): string {
+    return `orcha:storage-index:${this.#namespace}:${sessionId}`;
+  }
+
+  #putCache(sessionId: string, key: string, value: unknown): void {
+    let bucket = this.#cache.get(sessionId);
+    if (!bucket) {
+      bucket = new Map();
+      this.#cache.set(sessionId, bucket);
+    }
+    bucket.set(key, value);
+  }
+
+  #enqueue<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.#queues.get(sessionId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(task);
+    const tracked = next.finally(() => {
+      if (this.#queues.get(sessionId) === tracked) {
+        this.#queues.delete(sessionId);
+      }
+    });
+    this.#queues.set(sessionId, tracked);
+    return next;
+  }
 }
