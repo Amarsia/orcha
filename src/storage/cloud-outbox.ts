@@ -1,9 +1,22 @@
 import { resolveAmarsiaEndpoint } from "../amarsia/endpoint.js";
 import { OrchaError } from "../errors.js";
+import { splitStorageReference } from "./session-data-store.js";
+import type {
+  SessionDataEntryMeta,
+  SessionDataPathResolution,
+  SessionDataStore,
+} from "./session-data-store.js";
 import type { SessionEvent, SessionStore } from "../types.js";
 
 export interface CloudSessionStoreOptions {
   local: SessionStore;
+  key: string;
+  endpoint?: string;
+  agentName: string;
+}
+
+export interface CloudSessionDataStoreOptions {
+  local: SessionDataStore;
   key: string;
   endpoint?: string;
   agentName: string;
@@ -16,7 +29,7 @@ interface RemoteEventPage {
 
 const MAX_CONCURRENT_SESSIONS = 4;
 const MAX_BATCH_EVENTS = 100;
-const FETCH_TIMEOUT_MS = 10_000;
+const FETCH_TIMEOUT_MS = 30_000;
 const RETRY_BASE_MS = 250;
 const RETRY_MAX_MS = 30_000;
 const RECOVERY_ATTEMPTS = 4;
@@ -788,7 +801,7 @@ function incompleteFlushError(
   cause: Error | undefined,
 ): OrchaError {
   return storageError(
-    `Cloud storage flush incomplete; ${pendingCount} session(s) remain pending.`,
+    `Cloud storage flush incomplete; ${pendingCount} session(s) remain pending.${cause?.message ? ` Last error: ${cause.message}` : ""}`,
     { pendingCount },
     cause,
   );
@@ -800,4 +813,449 @@ function delay(milliseconds: number): Promise<void> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+interface PendingDataMutation {
+  key: string;
+  deleted: boolean;
+  value?: unknown;
+}
+
+interface PendingSessionDataBatch {
+  clear: boolean;
+  entries: Map<string, PendingDataMutation>;
+}
+
+/**
+ * A durable local-first outbox for `SessionDataStore` (`session://` entries).
+ * Local reads/writes never block on network I/O; mutations are batched per
+ * session and synced asynchronously to Amarsia Cloud, while cold sessions
+ * hydrate transparently from `/v3/session-storage/sessions/:id/data`.
+ */
+export class CloudSessionDataStore implements SessionDataStore {
+  readonly #local: SessionDataStore;
+  readonly #key: string;
+  readonly #endpoint: string;
+  readonly #agentName: string;
+  readonly #pending = new Map<string, PendingSessionDataBatch>();
+  readonly #running = new Set<string>();
+  readonly #parked = new Set<string>();
+  readonly #attempts = new Map<string, number>();
+  readonly #retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #hydratedSessions = new Set<string>();
+  readonly #hydratingSessions = new Map<string, Promise<void>>();
+  readonly #stateWaiters = new Set<() => void>();
+  readonly #fetchControllers = new Set<AbortController>();
+  #lastError: Error | undefined;
+  #closing = false;
+  #closed = false;
+  #closePromise: Promise<void> | undefined;
+
+  constructor(options: CloudSessionDataStoreOptions) {
+    if (!options.key.trim()) {
+      throw storageError(
+        'Storage strategy "cloud" requires a non-empty amarsia.key.',
+      );
+    }
+    this.#local = options.local;
+    this.#key = options.key;
+    this.#endpoint = resolveAmarsiaEndpoint(options.endpoint);
+    this.#agentName = options.agentName;
+  }
+
+  get cloudStoragePendingCount(): number {
+    return this.#pending.size;
+  }
+
+  get cloudStorageLastError(): Error | undefined {
+    return this.#lastError;
+  }
+
+  async get(sessionId: string, key: string): Promise<unknown | undefined> {
+    const localValue = await this.#local.get(sessionId, key);
+    if (localValue !== undefined) {
+      return localValue;
+    }
+    const batch = this.#pending.get(sessionId);
+    if (batch?.clear || batch?.entries.get(key)?.deleted) {
+      return undefined;
+    }
+    await this.#hydrateFromRemoteIfNeeded(sessionId);
+    return this.#local.get(sessionId, key);
+  }
+
+  async set(
+    sessionId: string,
+    key: string,
+    value: unknown,
+  ): Promise<SessionDataEntryMeta> {
+    if (this.#closing || this.#closed) {
+      throw storageError("Cloud session data storage is closing or closed.");
+    }
+    const meta = await this.#local.set(sessionId, key, value);
+    this.#hydratedSessions.add(sessionId);
+    this.#queueMutation(sessionId, { key: meta.key, deleted: false, value });
+    return meta;
+  }
+
+  async patch(
+    sessionId: string,
+    key: string,
+    path: string,
+    value: unknown,
+  ): Promise<SessionDataEntryMeta> {
+    if (this.#closing || this.#closed) {
+      throw storageError("Cloud session data storage is closing or closed.");
+    }
+    if ((await this.#local.get(sessionId, key)) === undefined) {
+      await this.#hydrateFromRemoteIfNeeded(sessionId);
+    }
+    const meta = await this.#local.patch(sessionId, key, path, value);
+    const fullValue = await this.#local.get(sessionId, meta.key);
+    this.#hydratedSessions.add(sessionId);
+    this.#queueMutation(sessionId, {
+      key: meta.key,
+      deleted: false,
+      value: fullValue,
+    });
+    return meta;
+  }
+
+  async delete(sessionId: string, key: string): Promise<boolean> {
+    if (this.#closing || this.#closed) {
+      throw storageError("Cloud session data storage is closing or closed.");
+    }
+    const removed = await this.#local.delete(sessionId, key);
+    this.#queueMutation(sessionId, { key: key.trim(), deleted: true });
+    return removed;
+  }
+
+  async list(sessionId: string): Promise<SessionDataEntryMeta[]> {
+    const localEntries = await this.#local.list(sessionId);
+    if (localEntries.length === 0 && !this.#pending.get(sessionId)?.clear) {
+      await this.#hydrateFromRemoteIfNeeded(sessionId);
+      return this.#local.list(sessionId);
+    }
+    return localEntries;
+  }
+
+  async resolvePath(
+    sessionId: string,
+    refPath: string,
+  ): Promise<SessionDataPathResolution> {
+    const first = await this.#local.resolvePath(sessionId, refPath);
+    if (first.found) {
+      return first;
+    }
+    const { key } = splitStorageReference(refPath);
+    const batch = this.#pending.get(sessionId);
+    if (batch?.clear || batch?.entries.get(key)?.deleted) {
+      return first;
+    }
+    await this.#hydrateFromRemoteIfNeeded(sessionId);
+    return this.#local.resolvePath(sessionId, refPath);
+  }
+
+  async clear(sessionId: string): Promise<void> {
+    if (this.#closing || this.#closed) {
+      throw storageError("Cloud session data storage is closing or closed.");
+    }
+    await this.#local.clear(sessionId);
+    this.#hydratedSessions.add(sessionId);
+    this.#pending.set(sessionId, { clear: true, entries: new Map() });
+    this.#parked.delete(sessionId);
+    this.#schedule();
+  }
+
+  async refreshCloudSessionData(sessionId: string): Promise<void> {
+    if (this.#closing || this.#closed) return;
+    await this.#pullRemoteSessionData(sessionId);
+  }
+
+  async flushCloudStorage(
+    options: { timeoutMs?: number } = {},
+  ): Promise<void> {
+    if (this.#closed) {
+      throw storageError("Cloud session data storage is closed.");
+    }
+    const timeoutMs = Math.max(0, options.timeoutMs ?? 2_000);
+    const deadline = Date.now() + timeoutMs;
+    this.#retryTimers.forEach((timer, sessionId) => {
+      clearTimeout(timer);
+      this.#retryTimers.delete(sessionId);
+    });
+    this.#parked.clear();
+    this.#schedule();
+    while (this.#pending.size > 0 || this.#running.size > 0) {
+      if (
+        this.#running.size === 0 &&
+        this.#retryTimers.size === 0 &&
+        [...this.#pending.keys()].every((sessionId) =>
+          this.#parked.has(sessionId),
+        )
+      ) {
+        throw incompleteFlushError(this.#pending.size, this.#lastError);
+      }
+      if (Date.now() >= deadline) {
+        throw incompleteFlushError(this.#pending.size, this.#lastError);
+      }
+      await this.#waitForState(deadline);
+      this.#schedule();
+    }
+  }
+
+  async closeCloudStorage(
+    options: { timeoutMs?: number } = {},
+  ): Promise<void> {
+    if (this.#closed) return;
+    if (this.#closePromise) return this.#closePromise;
+    this.#closing = true;
+    const close = (async () => {
+      let flushError: unknown;
+      try {
+        await this.flushCloudStorage(options);
+      } catch (error) {
+        flushError = error;
+      } finally {
+        this.#closed = true;
+        this.#retryTimers.forEach((timer) => clearTimeout(timer));
+        this.#retryTimers.clear();
+        this.#fetchControllers.forEach((controller) => controller.abort());
+        this.#fetchControllers.clear();
+        this.#signalState();
+      }
+      if (flushError) throw flushError;
+    })();
+    this.#closePromise = close;
+    return close;
+  }
+
+  #queueMutation(sessionId: string, mutation: PendingDataMutation): void {
+    let batch = this.#pending.get(sessionId);
+    if (!batch) {
+      batch = { clear: false, entries: new Map() };
+      this.#pending.set(sessionId, batch);
+    }
+    batch.entries.set(mutation.key, mutation);
+    this.#parked.delete(sessionId);
+    const timer = this.#retryTimers.get(sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.#retryTimers.delete(sessionId);
+    }
+    this.#schedule();
+  }
+
+  #schedule(): void {
+    if (this.#closed) return;
+    for (const sessionId of this.#pending.keys()) {
+      if (this.#running.size >= MAX_CONCURRENT_SESSIONS) return;
+      if (
+        this.#running.has(sessionId) ||
+        this.#parked.has(sessionId) ||
+        this.#retryTimers.has(sessionId)
+      ) {
+        continue;
+      }
+      this.#running.add(sessionId);
+      void this.#deliver(sessionId).finally(() => {
+        this.#running.delete(sessionId);
+        this.#signalState();
+        this.#schedule();
+      });
+    }
+  }
+
+  async #deliver(sessionId: string): Promise<void> {
+    try {
+      while (!this.#closed) {
+        const current = this.#pending.get(sessionId);
+        if (!current) return;
+        const snapshotClear = current.clear;
+        const snapshotEntries = [...current.entries.values()];
+        this.#pending.delete(sessionId);
+        try {
+          await this.#syncRemote(sessionId, snapshotClear, snapshotEntries);
+        } catch (error) {
+          this.#restoreFailedSnapshot(sessionId, snapshotClear, snapshotEntries);
+          throw error;
+        }
+        this.#attempts.delete(sessionId);
+        this.#lastError = undefined;
+        if (!this.#pending.has(sessionId)) {
+          this.#signalState();
+          return;
+        }
+      }
+    } catch (error) {
+      this.#recordError(error);
+      if (error instanceof RemoteUnavailableError) {
+        this.#scheduleRetry(sessionId);
+      } else {
+        this.#parked.add(sessionId);
+      }
+      this.#signalState();
+    }
+  }
+
+  #restoreFailedSnapshot(
+    sessionId: string,
+    snapshotClear: boolean,
+    snapshotEntries: PendingDataMutation[],
+  ): void {
+    const newer = this.#pending.get(sessionId);
+    if (newer?.clear) {
+      return;
+    }
+    const merged = new Map<string, PendingDataMutation>();
+    for (const item of snapshotEntries) {
+      merged.set(item.key, item);
+    }
+    if (newer) {
+      for (const [key, item] of newer.entries) {
+        merged.set(key, item);
+      }
+    }
+    this.#pending.set(sessionId, {
+      clear: snapshotClear,
+      entries: merged,
+    });
+  }
+
+  async #hydrateFromRemoteIfNeeded(sessionId: string): Promise<void> {
+    if (this.#hydratedSessions.has(sessionId) || this.#closed) {
+      return;
+    }
+    const existing = this.#hydratingSessions.get(sessionId);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const task = this.#pullRemoteSessionData(sessionId)
+      .catch((error: unknown) => {
+        this.#recordError(error);
+      })
+      .finally(() => {
+        this.#hydratingSessions.delete(sessionId);
+      });
+    this.#hydratingSessions.set(sessionId, task);
+    await task;
+  }
+
+  async #pullRemoteSessionData(sessionId: string): Promise<void> {
+    const url = new URL(
+      `${this.#endpoint}/v3/session-storage/sessions/${encodeURIComponent(sessionId)}/data`,
+    );
+    url.searchParams.set("agent_name", this.#agentName);
+    const response = await this.#fetch(url, {
+      headers: { "x-amarsia-project-key": this.#key },
+    });
+    await assertSuccessfulResponse(response);
+    const body = await response.json();
+    if (!isRecord(body) || !Array.isArray(body.entries)) {
+      throw storageError("Amarsia returned an invalid session data response.");
+    }
+    const pendingBatch = this.#pending.get(sessionId);
+    for (const entry of body.entries) {
+      if (!isRecord(entry) || typeof entry.key !== "string") continue;
+      if (pendingBatch?.clear || pendingBatch?.entries.has(entry.key)) {
+        continue;
+      }
+      if ((await this.#local.get(sessionId, entry.key)) === undefined) {
+        await this.#local.set(sessionId, entry.key, entry.value);
+      }
+    }
+    this.#hydratedSessions.add(sessionId);
+  }
+
+  async #syncRemote(
+    sessionId: string,
+    clear: boolean,
+    entries: PendingDataMutation[],
+  ): Promise<void> {
+    if (!clear && entries.length === 0) return;
+    const url = new URL(
+      `${this.#endpoint}/v3/session-storage/sessions/${encodeURIComponent(sessionId)}/data`,
+    );
+    const response = await this.#fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-amarsia-project-key": this.#key,
+      },
+      body: JSON.stringify({
+        agent_name: this.#agentName,
+        clear,
+        entries: entries.map((item) => ({
+          key: item.key,
+          deleted: item.deleted,
+          ...(item.deleted ? {} : { value: item.value ?? null }),
+        })),
+      }),
+    });
+    await assertSuccessfulResponse(response);
+  }
+
+  #scheduleRetry(sessionId: string): void {
+    if (
+      this.#closed ||
+      this.#parked.has(sessionId) ||
+      this.#retryTimers.has(sessionId)
+    ) {
+      return;
+    }
+    const attempt = (this.#attempts.get(sessionId) ?? 0) + 1;
+    this.#attempts.set(sessionId, attempt);
+    const ceiling = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (attempt - 1));
+    const delayMs = Math.floor(Math.random() * ceiling);
+    const timer = setTimeout(() => {
+      this.#retryTimers.delete(sessionId);
+      this.#signalState();
+      this.#schedule();
+    }, delayMs);
+    (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
+    this.#retryTimers.set(sessionId, timer);
+  }
+
+  async #fetch(input: URL, init: RequestInit): Promise<Response> {
+    const controller = new AbortController();
+    this.#fetchControllers.add(controller);
+    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    try {
+      return await fetch(input, { ...init, signal: controller.signal });
+    } catch (error) {
+      throw new RemoteUnavailableError(
+        `Amarsia session data storage is unavailable: ${String(error)}`,
+      );
+    } finally {
+      clearTimeout(timer);
+      this.#fetchControllers.delete(controller);
+    }
+  }
+
+  #recordError(error: unknown): void {
+    this.#lastError =
+      error instanceof Error ? error : new Error(String(error));
+    this.#signalState();
+  }
+
+  #signalState(): void {
+    for (const resolve of this.#stateWaiters) resolve();
+    this.#stateWaiters.clear();
+  }
+
+  async #waitForState(deadline: number): Promise<void> {
+    const remaining = Math.max(0, deadline - Date.now());
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        this.#stateWaiters.delete(done);
+        resolve();
+      }, remaining);
+      const done = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      this.#stateWaiters.add(done);
+    });
+  }
 }

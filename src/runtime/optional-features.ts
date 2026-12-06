@@ -1,4 +1,5 @@
 import type { ProviderResponseGenerator } from "../providers/types.js";
+import type { SessionDataStore } from "../storage/session-data-store.js";
 import type { SessionStore } from "../types.js";
 
 export interface CloudSessionStoreFactoryOptions {
@@ -8,9 +9,20 @@ export interface CloudSessionStoreFactoryOptions {
   agentName: string;
 }
 
+export interface CloudSessionDataStoreFactoryOptions {
+  local: SessionDataStore;
+  key: string;
+  endpoint?: string;
+  agentName: string;
+}
+
 export type CloudSessionStoreFactory = (
   options: CloudSessionStoreFactoryOptions,
 ) => SessionStore;
+
+export type CloudSessionDataStoreFactory = (
+  options: CloudSessionDataStoreFactoryOptions,
+) => SessionDataStore;
 
 export type InferenceGeneratorFactory = (configuration: {
   key: string;
@@ -19,6 +31,7 @@ export type InferenceGeneratorFactory = (configuration: {
 
 let inferenceGeneratorFactory: InferenceGeneratorFactory | undefined;
 let cloudSessionStoreFactory: CloudSessionStoreFactory | undefined;
+let cloudSessionDataStoreFactory: CloudSessionDataStoreFactory | undefined;
 
 /** @internal Registers the optional inference implementation. */
 export function setInferenceGeneratorFactory(
@@ -32,6 +45,13 @@ export function setCloudSessionStoreFactory(
   factory: CloudSessionStoreFactory,
 ): void {
   cloudSessionStoreFactory = factory;
+}
+
+/** @internal Registers the optional cloud session data storage implementation. */
+export function setCloudSessionDataStoreFactory(
+  factory: CloudSessionDataStoreFactory,
+): void {
+  cloudSessionDataStoreFactory = factory;
 }
 
 export function createInferenceGenerator(
@@ -54,4 +74,13 @@ export function createCloudSessionStore(
     );
   }
   return cloudSessionStoreFactory(options);
+}
+
+export function createCloudSessionDataStore(
+  options: CloudSessionDataStoreFactoryOptions,
+): SessionDataStore {
+  if (!cloudSessionDataStoreFactory) {
+    return options.local;
+  }
+  return cloudSessionDataStoreFactory(options);
 }

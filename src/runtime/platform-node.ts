@@ -4,7 +4,10 @@ import { syncAmarsiaProject } from "../amarsia/sync.js";
 import { createSessionStore } from "../storage/create-store.js";
 import { NodeFileSessionDataStore } from "../storage/node-session-data-store.js";
 import { NodeSqliteSessionDataStore } from "../storage/node-sqlite-facade.js";
-import { createCloudSessionStore } from "./optional-features.js";
+import {
+  createCloudSessionDataStore,
+  createCloudSessionStore,
+} from "./optional-features.js";
 import type { RuntimePlatform } from "./platform.js";
 
 export const nodeRuntimePlatform: RuntimePlatform = {
@@ -39,18 +42,31 @@ export const nodeRuntimePlatform: RuntimePlatform = {
   },
   createSessionDataStore({ configuration, projectRoot, manifest }) {
     const strategy = configuration.storage?.strategy;
-    if (strategy === "sqlite") {
-      return new NodeSqliteSessionDataStore(
-        configuration.storage?.directory,
-        projectRoot,
-        manifest.key ?? manifest.name,
-      );
+    const agentName = manifest.key ?? manifest.name;
+    const local =
+      strategy === "sqlite"
+        ? new NodeSqliteSessionDataStore(
+            configuration.storage?.directory,
+            projectRoot,
+            agentName,
+          )
+        : new NodeFileSessionDataStore(
+            configuration.storage?.directory,
+            projectRoot,
+            agentName,
+          );
+    if (strategy !== "cloud") {
+      return local;
     }
-    return new NodeFileSessionDataStore(
-      configuration.storage?.directory,
-      projectRoot,
-      manifest.key ?? manifest.name,
-    );
+    if (!configuration.amarsia?.key) {
+      throw new Error('Storage strategy "cloud" requires amarsia.key.');
+    }
+    return createCloudSessionDataStore({
+      local,
+      key: configuration.amarsia.key,
+      endpoint: configuration.amarsia.endpoint,
+      agentName,
+    });
   },
   syncProject({ configuration, bundle, projectRoot }) {
     if (!configuration.amarsia?.key) {

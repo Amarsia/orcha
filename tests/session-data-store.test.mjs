@@ -1120,3 +1120,92 @@ test("final JSON output ref self-heals on invalid ref, preserves business ref ob
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("CloudSessionDataStore syncs mutations to Amarsia Cloud and hydrates cold sessions", async () => {
+  const { CloudSessionDataStore } = await import("../dist/storage/cloud.js");
+  const remoteEntries = new Map();
+  let syncCalls = 0;
+  let fetchCalls = 0;
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (url.pathname.endsWith("/data") && method === "POST") {
+      syncCalls += 1;
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (body.clear) {
+        remoteEntries.clear();
+      }
+      for (const item of body.entries ?? []) {
+        if (item.deleted) {
+          remoteEntries.delete(item.key);
+        } else {
+          remoteEntries.set(item.key, {
+            key: item.key,
+            kind: Array.isArray(item.value) ? "array" : typeof item.value,
+            size_bytes: JSON.stringify(item.value).length,
+            value: item.value,
+            updated_at: new Date().toISOString(),
+          });
+        }
+      }
+      return new Response(
+        JSON.stringify({
+          updated_count: (body.entries ?? []).filter((e) => !e.deleted).length,
+          deleted_count: (body.entries ?? []).filter((e) => e.deleted).length,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.pathname.endsWith("/data") && method === "GET") {
+      fetchCalls += 1;
+      return new Response(
+        JSON.stringify({ entries: [...remoteEntries.values()] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  try {
+    const writerStore = new CloudSessionDataStore({
+      local: new MemorySessionDataStore(),
+      key: "amarsia_test_key",
+      endpoint: "http://localhost:8000",
+      agentName: "dataPipelineBot",
+    });
+
+    await writerStore.set("sess-cloud-1", "action:fetch_large_ledger:1", {
+      records: [{ id: "REC-1", amount: 500 }],
+    });
+    await writerStore.set("sess-cloud-1", "temp:scratch", { draft: true });
+    await writerStore.delete("sess-cloud-1", "temp:scratch");
+    await writerStore.flushCloudStorage({ timeoutMs: 2_000 });
+
+    assert.equal(writerStore.cloudStoragePendingCount, 0);
+    assert.ok(syncCalls >= 1);
+    assert.equal(remoteEntries.size, 1);
+
+    // Cold machine with empty local MemorySessionDataStore should hydrate transparently from remote
+    const readerStore = new CloudSessionDataStore({
+      local: new MemorySessionDataStore(),
+      key: "amarsia_test_key",
+      endpoint: "http://localhost:8000",
+      agentName: "dataPipelineBot",
+    });
+
+    const resolved = await readerStore.resolvePath(
+      "sess-cloud-1",
+      "action:fetch_large_ledger:1#/records/0/id",
+    );
+    assert.equal(resolved.found, true);
+    assert.equal(resolved.value, "REC-1");
+    assert.equal(fetchCalls, 1);
+
+    await writerStore.closeCloudStorage();
+    await readerStore.closeCloudStorage();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

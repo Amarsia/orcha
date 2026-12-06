@@ -35,12 +35,32 @@ const ALL_SCENARIOS: ScenarioName[] = [
   "multimodal-plus-storage",
 ];
 
+const SUPPORTED_AMARSIA_INFERENCE_PROVIDERS = new Set<ProviderName>([
+  "openai",
+  "anthropic",
+  "googlegenai",
+  "vertexai",
+  "deepseek",
+]);
+
+function isAmarsiaInferenceEnabled(): boolean {
+  const raw = (process.env.AMARSIA_INFERENCE ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
+function isCloudStorageEnabled(): boolean {
+  const raw = (process.env.STORAGE_STRATEGY ?? "").trim().toLowerCase();
+  return raw === "cloud";
+}
+
 // Full battle-test matrix: every provider, non-thinking + thinking/reasoning variants.
 const MATRIX_PROFILES: MatrixProfile[] = [
   {
     id: "openai-standard",
     provider: "openai",
-    model: process.env.OPENAI_TEST_MODEL ?? "gpt-4.1-mini",
+    model:
+      process.env.OPENAI_TEST_MODEL ??
+      (isAmarsiaInferenceEnabled() ? "gpt-4.1" : "gpt-4.1-mini"),
     supportsVision: true,
   },
   {
@@ -202,8 +222,16 @@ function selectProfiles(): MatrixProfile[] {
   const profileFilter = process.env.PROFILE?.trim().toLowerCase();
   const providerFilter = process.env.PROVIDER?.trim().toLowerCase();
   const modeFilter = process.env.MODE?.trim().toLowerCase(); // "standard" | "thinking" | "all"
+  const amarsiaInference = isAmarsiaInferenceEnabled();
 
   let selected = [...MATRIX_PROFILES];
+
+  if (amarsiaInference && !profileFilter && !providerFilter) {
+    // Amarsia Model Gateway supports OpenAI, Anthropic, Google GenAI, Vertex AI, and DeepSeek
+    selected = selected.filter((p) =>
+      SUPPORTED_AMARSIA_INFERENCE_PROVIDERS.has(p.provider),
+    );
+  }
 
   if (profileFilter && profileFilter !== "all") {
     const ids = new Set(profileFilter.split(",").map((s) => s.trim()));
@@ -282,6 +310,8 @@ function runProfileChild(
 if (!process.env.__BATTLE_CHILD_PROFILE) {
   const profiles = selectProfiles();
   const scenarios = parseRequestedScenarios();
+  const amarsiaInference = isAmarsiaInferenceEnabled();
+  const cloudStorage = isCloudStorageEnabled();
   const concurrency = Math.max(
     1,
     Math.min(
@@ -293,6 +323,12 @@ if (!process.env.__BATTLE_CHILD_PROFILE) {
 
   console.log(`\n=============================================================`);
   console.log(`OrchaJS Session Storage Battle Test`);
+  console.log(
+    `Inference Mode:  ${amarsiaInference ? `Amarsia Model Gateway (${process.env.AMARSIA_ENDPOINT ?? "http://0.0.0.0:8000"})` : "Direct Provider SDKs"}`,
+  );
+  console.log(
+    `Storage Mode:    ${cloudStorage ? "Amarsia Cloud + Local Outbox (strategy=cloud)" : "Local Node JSONL (strategy=node-jsonl)"}`,
+  );
   console.log(`Profiles (${profiles.length}):    ${profiles.map((p) => p.id).join(", ")}`);
   console.log(`Scenarios (${scenarios.length}):   ${scenarios.join(", ")}`);
   console.log(`Concurrency:     ${concurrency} parallel profile worker(s)`);
@@ -346,6 +382,8 @@ if (!activeProfile) {
 }
 
 const scenariosToRun = parseRequestedScenarios();
+const amarsiaInference = isAmarsiaInferenceEnabled();
+const cloudStorage = isCloudStorageEnabled();
 const isolatedRoot = await mkdtemp(resolve(tmpdir(), `orcha-battle-${activeProfile.id}-`));
 const isolatedAgentsRoot = resolve(isolatedRoot, "orcha");
 const isolatedStorageDir = resolve(isolatedRoot, ".orcha/sessions");
@@ -446,22 +484,45 @@ try {
   await patchAgentConfig(resolve(isolatedAgentsRoot, "dataExtractorBot/index.json"));
 
   const { orcha } = await import("orchajs");
+  const amarsiaKey = (process.env.AMARSIA_PROJECT_KEY ?? "").trim();
+  if ((amarsiaInference || cloudStorage) && !amarsiaKey) {
+    throw new Error(
+      "AMARSIA_PROJECT_KEY is required in .env when running with AMARSIA_INFERENCE=true or STORAGE_STRATEGY=cloud.",
+    );
+  }
+
   orcha.init({
     root: isolatedRoot,
-    storage: { directory: isolatedStorageDir },
-    providers: {
-      anthropic: process.env.ANTHROPIC_API_KEY ?? "",
-      bedrock: {
-        region: process.env.AWS_REGION ?? "us-east-1",
-      },
-      deepseek: process.env.DEEPSEEK_API_KEY ?? "",
-      googlegenai: process.env.GOOGLE_API_KEY ?? "",
-      openai: process.env.OPENAI_API_KEY ?? "",
-      vertexai: {
-        project: process.env.GOOGLE_CLOUD_PROJECT ?? "",
-        location: process.env.GOOGLE_CLOUD_LOCATION ?? "us-central1",
-      },
+    ...((amarsiaInference || cloudStorage)
+      ? {
+          amarsia: {
+            key: amarsiaKey,
+            endpoint: process.env.AMARSIA_ENDPOINT ?? "http://0.0.0.0:8000",
+            ...(amarsiaInference ? { inference: true } : {}),
+          },
+        }
+      : {}),
+    storage: {
+      directory: isolatedStorageDir,
+      ...(cloudStorage ? { strategy: "cloud" as const } : {}),
     },
+    ...(amarsiaInference
+      ? {}
+      : {
+          providers: {
+            anthropic: process.env.ANTHROPIC_API_KEY ?? "",
+            bedrock: {
+              region: process.env.AWS_REGION ?? "us-east-1",
+            },
+            deepseek: process.env.DEEPSEEK_API_KEY ?? "",
+            googlegenai: process.env.GOOGLE_API_KEY ?? "",
+            openai: process.env.OPENAI_API_KEY ?? "",
+            vertexai: {
+              project: process.env.GOOGLE_CLOUD_PROJECT ?? "",
+              location: process.env.GOOGLE_CLOUD_LOCATION ?? "us-central1",
+            },
+          },
+        }),
     agents: {
       dataPipelineBot: {
         path: "./dataPipelineBot",
@@ -499,12 +560,15 @@ try {
             `Expected deterministic key "action:fetch_large_ledger:1", found: ${stored.map((s) => s.key).join(", ")}`,
           );
         }
+        if (cloudStorage) {
+          await orcha.flushCloudStorage({ timeoutMs: 60_000 });
+        }
         reusableSessionId = res.sessionId;
         const sec = ((Date.now() - started) / 1000).toFixed(1);
         scenarioResults.push({
           scenario,
           status: "PASSED",
-          detail: `${sec}s, outTokens=${res.usage?.outputTokens ?? "?"}, stored=${stored.length}`,
+          detail: `${sec}s, outTokens=${res.usage?.outputTokens ?? "?"}, stored=${stored.length}${cloudStorage ? ", cloudSynced=true" : ""}`,
         });
       }
 
@@ -543,6 +607,9 @@ try {
         const storedAfter = await listStoredKeys(reusableSessionId);
         if (!storedAfter.some((e) => e.key === "run:1:output")) {
           throw new Error(`Expected "run:1:output" in workspace for multi-run reuse.`);
+        }
+        if (cloudStorage) {
+          await orcha.flushCloudStorage({ timeoutMs: 60_000 });
         }
         const sec = ((Date.now() - started) / 1000).toFixed(1);
         scenarioResults.push({
@@ -589,6 +656,9 @@ try {
             `Expected offloaded input key "input:run_1", found: ${stored.map((s) => s.key).join(", ")}`,
           );
         }
+        if (cloudStorage) {
+          await orcha.flushCloudStorage({ timeoutMs: 60_000 });
+        }
         const sec = ((Date.now() - started) / 1000).toFixed(1);
         scenarioResults.push({
           scenario,
@@ -630,6 +700,9 @@ try {
           throw new Error(`Run status=${res.status}: ${JSON.stringify(res)}`);
         }
         assertPipelineOutput(res.output, scenario);
+        if (cloudStorage) {
+          await orcha.flushCloudStorage({ timeoutMs: 60_000 });
+        }
         const sec = ((Date.now() - started) / 1000).toFixed(1);
         scenarioResults.push({
           scenario,

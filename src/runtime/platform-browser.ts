@@ -4,7 +4,10 @@ import {
 } from "../storage/browser-indexeddb.js";
 import { MemorySessionDataStore } from "../storage/session-data-store.js";
 import type { RuntimePlatform } from "./platform.js";
-import { createCloudSessionStore } from "./optional-features.js";
+import {
+  createCloudSessionDataStore,
+  createCloudSessionStore,
+} from "./optional-features.js";
 import { portableRandomUUID } from "./random-id.js";
 
 export const browserRuntimePlatform: RuntimePlatform = {
@@ -37,12 +40,26 @@ export const browserRuntimePlatform: RuntimePlatform = {
     });
   },
   createSessionDataStore({ configuration, manifest }) {
-    if (typeof indexedDB === "undefined") {
-      return new MemorySessionDataStore();
+    const strategy = configuration.storage?.strategy ?? "indexeddb";
+    const agentName = manifest.key ?? manifest.name;
+    const local =
+      typeof indexedDB === "undefined"
+        ? new MemorySessionDataStore()
+        : new BrowserIndexedDbSessionDataStore(
+            agentName,
+            configuration.storage?.directory ?? "orchajs",
+          );
+    if (strategy !== "cloud") {
+      return local;
     }
-    return new BrowserIndexedDbSessionDataStore(
-      manifest.key ?? manifest.name,
-      configuration.storage?.directory ?? "orchajs",
-    );
+    if (!configuration.amarsia?.key) {
+      throw new Error('Storage strategy "cloud" requires amarsia.key.');
+    }
+    return createCloudSessionDataStore({
+      local,
+      key: configuration.amarsia.key,
+      endpoint: configuration.amarsia.endpoint,
+      agentName,
+    });
   },
 };

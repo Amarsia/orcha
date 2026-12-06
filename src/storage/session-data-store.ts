@@ -51,6 +51,11 @@ export interface SessionDataStore {
     refPath: string,
   ): Promise<SessionDataPathResolution>;
   clear(sessionId: string): Promise<void>;
+  readonly cloudStoragePendingCount?: number | undefined;
+  readonly cloudStorageLastError?: Error | undefined;
+  refreshCloudSessionData?(sessionId: string): Promise<void>;
+  flushCloudStorage?(options?: { timeoutMs?: number }): Promise<void>;
+  closeCloudStorage?(options?: { timeoutMs?: number }): Promise<void>;
 }
 
 export interface SessionDataHandle {

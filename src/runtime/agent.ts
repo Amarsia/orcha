@@ -4197,6 +4197,16 @@ function buildSessionEventRefFallback(
           event.data.output,
         );
       }
+    } else if (
+      event.type === "message.created" &&
+      event.data.role === "assistant" &&
+      typeof event.run === "number" &&
+      event.data.parsedOutput !== undefined
+    ) {
+      index.set(
+        buildRunOutputStorageKey(event.run),
+        event.data.parsedOutput,
+      );
     }
   }
   return (key: string) => index.get(key);

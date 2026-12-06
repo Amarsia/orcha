@@ -6,11 +6,12 @@ import { getGlobalCompiledManifest } from "./runtime/compiler-hook.js";
 import { createOrcha } from "./runtime/create-orcha.js";
 import type { OrchaClient } from "./runtime/create-orcha.js";
 import {
+  setCloudSessionDataStoreFactory,
   setCloudSessionStoreFactory,
   setInferenceGeneratorFactory,
 } from "./runtime/optional-features.js";
 import { reactNativeRuntimePlatform } from "./runtime/platform-react-native.js";
-import { CloudSessionStore } from "./storage/cloud.js";
+import { CloudSessionDataStore, CloudSessionStore } from "./storage/cloud.js";
 
 setNativeRuntimeLoader(async () => {
   const modulePath = "./runtime/actions/browser-native.js";
@@ -18,6 +19,9 @@ setNativeRuntimeLoader(async () => {
 });
 setInferenceGeneratorFactory(createAmarsiaInferenceGenerator);
 setCloudSessionStoreFactory((options) => new CloudSessionStore(options));
+setCloudSessionDataStoreFactory(
+  (options) => new CloudSessionDataStore(options),
+);
 
 const REACT_NATIVE_ORCHA_SINGLETON_KEY = Symbol.for(
   "orchajs.reactNativeRuntime",
