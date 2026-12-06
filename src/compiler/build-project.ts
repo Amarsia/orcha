@@ -418,11 +418,12 @@ function createOptionalFeatureRuntimeSource(options: {
       "../storage/cloud.js",
     ).replaceAll("\\", "/");
     imports.push(
-      `import { CloudSessionStore } from ${JSON.stringify(cloudPath)};`,
-      `import { setCloudSessionStoreFactory } from ${JSON.stringify(hooksPath)};`,
+      `import { CloudSessionDataStore, CloudSessionStore } from ${JSON.stringify(cloudPath)};`,
+      `import { setCloudSessionDataStoreFactory, setCloudSessionStoreFactory } from ${JSON.stringify(hooksPath)};`,
     );
     registrations.push(
       "setCloudSessionStoreFactory((options) => new CloudSessionStore(options));",
+      "setCloudSessionDataStoreFactory((options) => new CloudSessionDataStore(options));",
     );
   }
   return [...imports, ...registrations, ""].join("\n");

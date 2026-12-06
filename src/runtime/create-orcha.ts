@@ -66,6 +66,7 @@ class OrchaRuntimeCore implements Orcha {
   #client: OrchaClient | undefined;
   #telemetry: RunTelemetryClient | undefined;
   #stores = new Set<SessionStore>();
+  #dataStores = new Set<SessionDataStore>();
   #closing: Promise<void> | undefined;
   readonly #activeSessions = new Set<string>();
   readonly #sessionControls = new Map<
@@ -203,6 +204,7 @@ class OrchaRuntimeCore implements Orcha {
           manifest,
         }) ??
         new MemorySessionDataStore();
+      this.#dataStores.add(dataStore);
       const subagents = Object.fromEntries(
         Object.entries(manifest.subagents ?? {}).map(
           ([subagentName, subagentManifest]) => {
@@ -271,12 +273,18 @@ class OrchaRuntimeCore implements Orcha {
     for (const store of this.#stores) {
       pending += store.cloudStoragePendingCount ?? 0;
     }
+    for (const store of this.#dataStores) {
+      pending += store.cloudStoragePendingCount ?? 0;
+    }
     return pending;
   }
 
   get cloudStorageLastError(): Error | undefined {
     let error: Error | undefined;
     for (const store of this.#stores) {
+      error = store.cloudStorageLastError ?? error;
+    }
+    for (const store of this.#dataStores) {
       error = store.cloudStorageLastError ?? error;
     }
     return error;
@@ -287,11 +295,14 @@ class OrchaRuntimeCore implements Orcha {
   ): Promise<void> {
     const normalized =
       typeof options === "number" ? { timeoutMs: options } : options;
-    await Promise.all(
-      [...this.#stores].map((store) =>
+    await Promise.all([
+      ...[...this.#stores].map((store) =>
         store.flushCloudStorage?.(normalized),
       ),
-    );
+      ...[...this.#dataStores].map((store) =>
+        store.flushCloudStorage?.(normalized),
+      ),
+    ]);
   }
 
   async close(options: { timeoutMs?: number } = {}): Promise<void> {
@@ -300,6 +311,9 @@ class OrchaRuntimeCore implements Orcha {
       const backupOperations = [
         this.#telemetry?.close(options),
         ...[...this.#stores].map((store) =>
+          store.closeCloudStorage?.(options),
+        ),
+        ...[...this.#dataStores].map((store) =>
           store.closeCloudStorage?.(options),
         ),
       ].filter((operation): operation is Promise<void> =>
@@ -319,6 +333,7 @@ class OrchaRuntimeCore implements Orcha {
           result.status === "rejected",
       );
       this.#stores.clear();
+      this.#dataStores.clear();
       this.#agents.clear();
       this.#telemetry = undefined;
       this.#bundle = undefined;

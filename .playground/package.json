@@ -11,6 +11,8 @@
     "test:agents:local": "node --require dotenv/config --import tsx src/tests.ts",
     "test:storage": "node --require dotenv/config --import tsx src/test-storage.ts",
     "test:battle": "node --require dotenv/config --import tsx src/battle-test.ts",
+    "test:battle:amarsia": "AMARSIA_INFERENCE=true node --require dotenv/config --import tsx src/battle-test.ts",
+    "test:battle:cloud": "AMARSIA_INFERENCE=true STORAGE_STRATEGY=cloud node --require dotenv/config --import tsx src/battle-test.ts",
     "build": "node scripts/build.mjs",
     "start:production": "NODE_ENV=production node dist/index.js",
     "start:production:local": "NODE_ENV=production node --require dotenv/config dist/index.js"

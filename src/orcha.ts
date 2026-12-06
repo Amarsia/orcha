@@ -26,11 +26,12 @@ import {
   requireRuntimeModule,
 } from "./runtime/node-module-loader.js";
 import {
+  setCloudSessionDataStoreFactory,
   setCloudSessionStoreFactory,
   setInferenceGeneratorFactory,
 } from "./runtime/optional-features.js";
 import { nodeRuntimePlatform } from "./runtime/platform-node.js";
-import { CloudSessionStore } from "./storage/cloud.js";
+import { CloudSessionDataStore, CloudSessionStore } from "./storage/cloud.js";
 import type {
   CompiledBundle,
   OrchaInitConfiguration,
@@ -54,6 +55,9 @@ setMcpClientFactory(async (server, credentials) => {
 });
 setInferenceGeneratorFactory(createAmarsiaInferenceGenerator);
 setCloudSessionStoreFactory((options) => new CloudSessionStore(options));
+setCloudSessionDataStoreFactory(
+  (options) => new CloudSessionDataStore(options),
+);
 
 const NODE_ORCHA_SINGLETON_KEY = Symbol.for("orchajs.runtime");
 

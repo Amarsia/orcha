@@ -3,7 +3,10 @@ import {
   ReactNativeSessionDataStore,
 } from "../storage/react-native-jsonl.js";
 import type { RuntimePlatform } from "./platform.js";
-import { createCloudSessionStore } from "./optional-features.js";
+import {
+  createCloudSessionDataStore,
+  createCloudSessionStore,
+} from "./optional-features.js";
 import { portableRandomUUID } from "./random-id.js";
 
 export const reactNativeRuntimePlatform: RuntimePlatform = {
@@ -34,7 +37,21 @@ export const reactNativeRuntimePlatform: RuntimePlatform = {
       agentName: manifest.key ?? manifest.name,
     });
   },
-  createSessionDataStore({ manifest }) {
-    return new ReactNativeSessionDataStore(manifest.key ?? manifest.name);
+  createSessionDataStore({ configuration, manifest }) {
+    const strategy = configuration.storage?.strategy ?? "react-native";
+    const agentName = manifest.key ?? manifest.name;
+    const local = new ReactNativeSessionDataStore(agentName);
+    if (strategy !== "cloud") {
+      return local;
+    }
+    if (!configuration.amarsia?.key) {
+      throw new Error('Storage strategy "cloud" requires amarsia.key.');
+    }
+    return createCloudSessionDataStore({
+      local,
+      key: configuration.amarsia.key,
+      endpoint: configuration.amarsia.endpoint,
+      agentName,
+    });
   },
 };
