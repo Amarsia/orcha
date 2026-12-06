@@ -1,5 +1,11 @@
 # orchajs
 
+## 0.31.0
+
+### Minor Changes
+
+- [#157](https://github.com/Amarsia/orcha/pull/157) [`3af9fbf`](https://github.com/Amarsia/orcha/commit/3af9fbf9a6f932c41c95359344c1ca14a90bf50a) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Add `CloudSessionDataStore` with cold-session hydration and durable outbox sync across Node, Browser, and React Native, plus battle-test support for Amarsia Model Gateway and Cloud Storage.
+
 ## 0.30.0
 
 ### Minor Changes
