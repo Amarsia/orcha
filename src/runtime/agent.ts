@@ -73,6 +73,7 @@ import { McpClientPool } from "./mcp/client.js";
 import type { AvailableMcpTool } from "./mcp/client.js";
 import { portableRandomUUID } from "./random-id.js";
 import {
+  createScopedSessionDataHandle,
   createSessionDataHandle,
   MemorySessionDataStore,
   measureJsonBytes,
@@ -93,6 +94,7 @@ import {
   executeSessionStorageTool,
   hydrateSessionRefs,
   SESSION_DATA_INLINE_STORE_BYTES,
+  SESSION_DATA_OFFLOAD_BYTES,
   SESSION_STORAGE_TOOL_NAMES,
   sessionStorageToolDefinitions,
   withSessionRefSchema,
@@ -231,10 +233,19 @@ export class RuntimeAgent implements AgentRuntime {
     const events = await this.#readSession(sessionId);
     this.#assertOwnedSession(sessionId, events);
     const rootSessionId = sessionLineage(events)?.rootSessionId ?? sessionId;
-    const entries = await this.#dataStore.list(rootSessionId);
+    const ownEntries = await this.#dataStore.list(sessionId);
+    const rootEntries =
+      rootSessionId !== sessionId
+        ? await this.#dataStore.list(rootSessionId)
+        : [];
+    const seen = new Set(ownEntries.map((entry) => entry.key));
+    const entries = [
+      ...ownEntries,
+      ...rootEntries.filter((entry) => !seen.has(entry.key)),
+    ];
     return {
       rootSessionId,
-      entries: [...entries].sort((left, right) =>
+      entries: entries.sort((left, right) =>
         right.updatedAt.localeCompare(left.updatedAt),
       ),
     };
@@ -255,6 +266,21 @@ export class RuntimeAgent implements AgentRuntime {
     const events = await this.#readSession(sessionId);
     this.#assertOwnedSession(sessionId, events);
     const rootSessionId = sessionLineage(events)?.rootSessionId ?? sessionId;
+    const ownResolved = await this.#dataStore.resolvePath(sessionId, refPath);
+    if (ownResolved.found || rootSessionId === sessionId) {
+      const entries = await this.#dataStore.list(sessionId);
+      const meta = entries.find((entry) => entry.key === ownResolved.key);
+      return {
+        rootSessionId,
+        key: ownResolved.key,
+        ...(ownResolved.subPath !== undefined
+          ? { subPath: ownResolved.subPath }
+          : {}),
+        found: ownResolved.found,
+        value: ownResolved.value,
+        ...(meta ? { meta } : {}),
+      };
+    }
     const resolved = await this.#dataStore.resolvePath(rootSessionId, refPath);
     const entries = await this.#dataStore.list(rootSessionId);
     const meta = entries.find((entry) => entry.key === resolved.key);
@@ -289,7 +315,29 @@ export class RuntimeAgent implements AgentRuntime {
     meta?: SessionDataEntryMeta;
   }> {
     const child = await this.#ownedChild(undefined, childSessionId);
-    return child._getSessionData(childSessionId, refPath);
+    const childResult = await child._getSessionData(childSessionId, refPath);
+    if (childResult.found) {
+      return childResult;
+    }
+    const parentResult = await this.#dataStore.resolvePath(
+      childResult.rootSessionId,
+      refPath,
+    );
+    if (!parentResult.found) {
+      return childResult;
+    }
+    const entries = await this.#dataStore.list(childResult.rootSessionId);
+    const meta = entries.find((entry) => entry.key === parentResult.key);
+    return {
+      rootSessionId: childResult.rootSessionId,
+      key: parentResult.key,
+      ...(parentResult.subPath !== undefined
+        ? { subPath: parentResult.subPath }
+        : {}),
+      found: parentResult.found,
+      value: parentResult.value,
+      ...(meta ? { meta } : {}),
+    };
   }
 
   run(input: AgentInput | AgentContentInput): Execution {
@@ -1080,15 +1128,29 @@ export class RuntimeAgent implements AgentRuntime {
         lineage?.rootSessionId ??
         sessionLineage(sessionEvents)?.rootSessionId ??
         sessionId;
-      const dataHandle =
+      const ownDataHandle = createSessionDataHandle(this.#dataStore, sessionId);
+      const dataHandle = createScopedSessionDataHandle(
+        ownDataHandle,
         sharedDataHandle ??
-        createSessionDataHandle(this.#dataStore, rootSessionId);
+          (rootSessionId !== sessionId
+            ? createSessionDataHandle(this.#dataStore, rootSessionId)
+            : undefined),
+      );
+
+      const hasStaticWorkflowTools =
+        Object.values(this.#manifest.actions ?? {}).some(
+          (action) => action.execution === "local",
+        ) ||
+        capabilities.length > 0 ||
+        Object.keys(this.#subagents).length > 0 ||
+        Object.keys(this.#manifest.mcpServers ?? {}).length > 0;
 
       const preparedContent = await prepareInputContentWithSessionStorage(
         input.content,
         content,
         writer.run,
         dataHandle,
+        hasStaticWorkflowTools,
       );
 
       const runEvents = [
@@ -1223,9 +1285,11 @@ export class RuntimeAgent implements AgentRuntime {
       }
       const rootSessionId =
         sessionLineage(events)?.rootSessionId ?? sessionId;
-      const dataHandle = createSessionDataHandle(
-        this.#dataStore,
-        rootSessionId,
+      const dataHandle = createScopedSessionDataHandle(
+        createSessionDataHandle(this.#dataStore, sessionId),
+        rootSessionId !== sessionId
+          ? createSessionDataHandle(this.#dataStore, rootSessionId)
+          : undefined,
       );
 
       const existingToolMessage = events.find(
@@ -1306,10 +1370,16 @@ export class RuntimeAgent implements AgentRuntime {
     toolRound = 0,
     publishOutput?: OutputSnapshotPublisher<unknown>,
     publishSnapshot?: ExecutionSnapshotPublisher<unknown>,
-    dataHandle: SessionDataHandle = createSessionDataHandle(
-      this.#dataStore,
-      sessionLineage(previousEvents)?.rootSessionId ?? sessionId,
-    ),
+    dataHandle: SessionDataHandle = (() => {
+      const rootSessionId =
+        sessionLineage(previousEvents)?.rootSessionId ?? sessionId;
+      return createScopedSessionDataHandle(
+        createSessionDataHandle(this.#dataStore, sessionId),
+        rootSessionId !== sessionId
+          ? createSessionDataHandle(this.#dataStore, rootSessionId)
+          : undefined,
+      );
+    })(),
     finalRefRetries = 0,
   ): Promise<RunResult> {
     try {
@@ -1832,17 +1902,18 @@ export class RuntimeAgent implements AgentRuntime {
       let finalOutput = response.output;
       let finalAssistantEvent: SessionEvent = assistantEvent;
       if (
-        sessionStorageEnabled &&
+        (sessionStorageEnabled || this.#manifest.outputType === "json") &&
         this.#manifest.outputType === "json" &&
         finalOutput !== undefined
       ) {
         try {
-          const { hydrated, resolvedCount } = await hydrateSessionRefs(
-            finalOutput,
-            dataHandle,
-            buildSessionEventRefFallback(previousEvents),
-          );
-          if (resolvedCount > 0) {
+          const { hydrated, resolvedCount, strippedCount } =
+            await hydrateSessionRefs(
+              finalOutput,
+              dataHandle,
+              buildSessionEventRefFallback(previousEvents),
+            );
+          if (resolvedCount > 0 || strippedCount > 0) {
             validateStructuredValue(
               hydrated,
               this.#manifest.outputSchema ?? {},
@@ -4414,26 +4485,31 @@ async function prepareInputContentWithSessionStorage(
   normalizedContent: MessageContent[],
   runNumber: number,
   dataHandle: SessionDataHandle,
+  hasWorkflowTools = true,
 ): Promise<MessageContent[]> {
   if (!Array.isArray(rawInputContent)) {
     return normalizedContent;
   }
 
-  let largeBlockCount = 0;
+  let candidateBlockCount = 0;
   for (const item of rawInputContent) {
     if (
       typeof item === "object" &&
       item !== null &&
       "type" in item &&
       (item as { type?: unknown }).type === "json" &&
-      "data" in item &&
-      measureJsonBytes((item as { data?: unknown }).data) >=
-        SESSION_DATA_INLINE_STORE_BYTES
+      "data" in item
     ) {
-      largeBlockCount += 1;
+      const bytes = measureJsonBytes((item as { data?: unknown }).data);
+      if (
+        bytes > SESSION_DATA_OFFLOAD_BYTES ||
+        (hasWorkflowTools && bytes >= SESSION_DATA_INLINE_STORE_BYTES)
+      ) {
+        candidateBlockCount += 1;
+      }
     }
   }
-  if (largeBlockCount === 0) {
+  if (candidateBlockCount === 0) {
     return normalizedContent;
   }
 
@@ -4456,12 +4532,15 @@ async function prepareInputContentWithSessionStorage(
     }
     const data = (rawItem as { data?: unknown }).data;
     const sizeBytes = measureJsonBytes(data);
-    if (sizeBytes < SESSION_DATA_INLINE_STORE_BYTES) {
+    if (
+      sizeBytes <= SESSION_DATA_OFFLOAD_BYTES &&
+      (!hasWorkflowTools || sizeBytes < SESSION_DATA_INLINE_STORE_BYTES)
+    ) {
       continue;
     }
     const key = buildRunInputStorageKey(
       runNumber,
-      largeBlockCount > 1 ? jsonCursor : undefined,
+      candidateBlockCount > 1 ? jsonCursor : undefined,
     );
     jsonCursor += 1;
     const tiered = await applyTieredPayloadStorage(key, data, dataHandle);

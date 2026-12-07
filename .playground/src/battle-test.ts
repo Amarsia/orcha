@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { cp, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -26,13 +26,15 @@ type ScenarioName =
   | "single-3tier"
   | "multi-run-resume"
   | "large-input-offload"
-  | "multimodal-plus-storage";
+  | "multimodal-plus-storage"
+  | "leaf-isolation-and-shape";
 
 const ALL_SCENARIOS: ScenarioName[] = [
   "single-3tier",
   "multi-run-resume",
   "large-input-offload",
   "multimodal-plus-storage",
+  "leaf-isolation-and-shape",
 ];
 
 const SUPPORTED_AMARSIA_INFERENCE_PROVIDERS = new Set<ProviderName>([
@@ -435,6 +437,46 @@ async function listStoredKeys(
   return out;
 }
 
+async function dumpFailedSessionTrace(
+  agentName: string,
+  sessionId: string | undefined,
+): Promise<string> {
+  if (!sessionId) return "";
+  try {
+    const raw = await readFile(
+      resolve(isolatedStorageDir, agentName, `${sessionId}.jsonl`),
+      "utf8",
+    );
+    const lines = raw
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { type: string; sequence: number; data?: Record<string, unknown> });
+    const trace: string[] = [];
+    for (const ev of lines) {
+      if (ev.type === "message.created" && ev.data?.role === "assistant") {
+        const parts = Array.isArray(ev.data.content) ? ev.data.content : [];
+        const calls = parts
+          .filter((p): p is { type: string; name?: string; arguments?: unknown } => Boolean(p && typeof p === "object" && (p as { type?: string }).type === "tool_call"))
+          .map((c) => `${c.name}(${JSON.stringify(c.arguments).slice(0, 120)})`);
+        if (calls.length > 0) {
+          trace.push(`  #${ev.sequence} CALL: ${calls.join(" | ")}`);
+        }
+      } else if (ev.type === "message.created" && ev.data?.role === "tool") {
+        const parts = Array.isArray(ev.data.content) ? ev.data.content : [];
+        const errs = parts
+          .filter((p): p is { isError?: boolean; output?: unknown } => Boolean(p && typeof p === "object" && (p as { isError?: boolean }).isError))
+          .map((p) => JSON.stringify(p.output).slice(0, 160));
+        if (errs.length > 0) {
+          trace.push(`  #${ev.sequence} TOOL_ERR: ${errs.join(" | ")}`);
+        }
+      }
+    }
+    return trace.length > 0 ? `\n--- Tool trace (${sessionId}) ---\n${trace.slice(-25).join("\n")}` : "";
+  } catch {
+    return "";
+  }
+}
+
 function assertPipelineOutput(output: unknown, label: string): void {
   const report = output as {
     accountId?: string;
@@ -483,6 +525,170 @@ try {
   await patchAgentConfig(resolve(isolatedAgentsRoot, "dataPipelineBot/index.json"));
   await patchAgentConfig(resolve(isolatedAgentsRoot, "dataExtractorBot/index.json"));
 
+  // Scaffold isolated agents for "leaf-isolation-and-shape" regression scenario:
+  // 1) pureLeafAnalyst: zero actions/subagents, strict JSON output
+  // 2) shapeGuardPipeline: fetches 2 Tier-2 docs, runs pureLeafAnalyst + parallel dataExtractors,
+  //    and validates flat [{ documentType, fields }] shape with ZERO `{ data: ... }` wrappers
+  const leafDir = resolve(isolatedAgentsRoot, "pureLeafAnalyst");
+  await mkdir(leafDir, { recursive: true });
+  await writeFile(
+    resolve(leafDir, "index.json"),
+    `${JSON.stringify(
+      {
+        name: "Pure Leaf Analyst",
+        description: "Pure single-turn JSON analyst with zero tools.",
+        provider: activeProfile.provider,
+        model: activeProfile.model,
+        ...(activeProfile.reasoningLevel
+          ? { reasoningLevel: activeProfile.reasoningLevel }
+          : {}),
+        maxTokens: 2048,
+        outputType: "json",
+        outputSchema: {
+          type: "object",
+          properties: {
+            entityName: { type: "string" },
+            totalRevenue: { type: "number" },
+            verdict: { type: "string" },
+          },
+          required: ["entityName", "totalRevenue", "verdict"],
+          additionalProperties: false,
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+  await writeFile(
+    resolve(leafDir, "instructions.md"),
+    "You are a pure single-turn analyst. Read the provided JSON documents and return `{ entityName, totalRevenue, verdict }`.\n",
+    "utf8",
+  );
+
+  const shapePipelineDir = resolve(isolatedAgentsRoot, "shapeGuardPipeline");
+  await mkdir(resolve(shapePipelineDir, "actions/fetchTaxDoc"), { recursive: true });
+  await mkdir(resolve(shapePipelineDir, "actions/verifyFlatDocs"), { recursive: true });
+  await writeFile(
+    resolve(shapePipelineDir, "index.json"),
+    `${JSON.stringify(
+      {
+        name: "Shape Guard Pipeline",
+        description: "Regression guard for leaf isolation, parallel subagents, and flat doc shape preservation.",
+        provider: activeProfile.provider,
+        model: activeProfile.model,
+        ...(activeProfile.reasoningLevel
+          ? { reasoningLevel: activeProfile.reasoningLevel }
+          : {}),
+        maxTokens: 4096,
+        outputType: "json",
+        outputSchema: {
+          type: "object",
+          properties: {
+            passed: { type: "boolean" },
+            docCount: { type: "number" },
+            leafVerdict: { type: "string" },
+            extractorCount: { type: "number" },
+          },
+          required: ["passed", "docCount", "leafVerdict", "extractorCount"],
+          additionalProperties: false,
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+  await writeFile(
+    resolve(shapePipelineDir, "instructions.md"),
+    [
+      "Run these steps in order:",
+      "1. Call `fetch_tax_doc` twice in parallel: once with `documentType: \"profit_loss\"` and once with `documentType: \"balance_sheet\"`.",
+      "2. Call `run_agent` in parallel for: `pureLeafAnalyst` (passing entityName \"Acme Corp\" and both fetched documents), and two `dataExtractor` calls (region \"US\" and region \"EU\").",
+      "3. Call `verify_flat_docs` passing `parsedDocuments` as an array of `{ documentType, fields }` objects — NEVER wrap `fields` inside an extra `data` property.",
+      "4. Return `{ passed, docCount, leafVerdict, extractorCount }`.",
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  await writeFile(
+    resolve(shapePipelineDir, "actions/fetchTaxDoc/index.json"),
+    `${JSON.stringify(
+      {
+        name: "fetch_tax_doc",
+        description: "Fetch a medium (~3 KB) parsed tax document with top-level `fields`.",
+        parameters: {
+          type: "object",
+          properties: { documentType: { type: "string" } },
+          required: ["documentType"],
+          additionalProperties: false,
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+  await writeFile(
+    resolve(shapePipelineDir, "actions/fetchTaxDoc/index.js"),
+    `export default async function fetchTaxDoc({ documentType }) {
+  const fields = { total_revenue: 2150000, net_income: 420000 };
+  for (let i = 0; i < 95; i += 1) {
+    fields[\`line_item_\${i}\`] = (i + 1) * 100;
+  }
+  return { documentType, fields };
+}
+`,
+    "utf8",
+  );
+  await writeFile(
+    resolve(shapePipelineDir, "actions/verifyFlatDocs/index.json"),
+    `${JSON.stringify(
+      {
+        name: "verify_flat_docs",
+        description: "Verify every item in parsedDocuments has flat `{ documentType, fields }` with no extra wrapper key.",
+        parameters: {
+          type: "object",
+          properties: {
+            parsedDocuments: {
+              type: "array",
+              description: "Array of `{ documentType, fields }` objects",
+            },
+          },
+          required: ["parsedDocuments"],
+          additionalProperties: false,
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+  await writeFile(
+    resolve(shapePipelineDir, "actions/verifyFlatDocs/index.js"),
+    `export default async function verifyFlatDocs({ parsedDocuments }) {
+  if (!Array.isArray(parsedDocuments) || parsedDocuments.length < 2) {
+    throw new Error("Expected at least 2 parsedDocuments");
+  }
+  for (const doc of parsedDocuments) {
+    if (!doc || typeof doc !== "object") {
+      throw new Error("Each document must be an object");
+    }
+    if ("_sessionRef" in doc) {
+      throw new Error("Leaked _sessionRef into verify_flat_docs");
+    }
+    if ("data" in doc && !doc.fields) {
+      throw new Error("Unexpected extra { data: ... } wrapper around fields");
+    }
+    if (!doc.fields || typeof doc.fields.total_revenue !== "number") {
+      throw new Error("Missing flat doc.fields.total_revenue");
+    }
+  }
+  return { passed: true, docCount: parsedDocuments.length };
+}
+`,
+    "utf8",
+  );
+
   const { orcha } = await import("orchajs");
   const amarsiaKey = (process.env.AMARSIA_PROJECT_KEY ?? "").trim();
   if ((amarsiaInference || cloudStorage) && !amarsiaKey) {
@@ -530,6 +736,13 @@ try {
           dataExtractor: "./dataExtractorBot",
         },
       },
+      shapeGuardPipeline: {
+        path: "./shapeGuardPipeline",
+        subagents: {
+          pureLeafAnalyst: "./pureLeafAnalyst",
+          dataExtractor: "./dataExtractorBot",
+        },
+      },
     },
   });
 
@@ -548,7 +761,8 @@ try {
         }).result;
 
         if (res.status !== "completed") {
-          throw new Error(`Run status=${res.status}: ${JSON.stringify(res)}`);
+          const trace = await dumpFailedSessionTrace("dataPipelineBot", res.sessionId);
+          throw new Error(`Run status=${res.status}: ${JSON.stringify(res)}${trace}`);
         }
         assertPipelineOutput(res.output, scenario);
         const stored = await listStoredKeys(res.sessionId);
@@ -647,7 +861,8 @@ try {
         }).result;
 
         if (res.status !== "completed") {
-          throw new Error(`Run status=${res.status}: ${JSON.stringify(res)}`);
+          const trace = await dumpFailedSessionTrace("dataPipelineBot", res.sessionId);
+          throw new Error(`Run status=${res.status}: ${JSON.stringify(res)}${trace}`);
         }
         assertPipelineOutput(res.output, scenario);
         const stored = await listStoredKeys(res.sessionId);
@@ -697,7 +912,8 @@ try {
         }).result;
 
         if (res.status !== "completed") {
-          throw new Error(`Run status=${res.status}: ${JSON.stringify(res)}`);
+          const trace = await dumpFailedSessionTrace("dataPipelineBot", res.sessionId);
+          throw new Error(`Run status=${res.status}: ${JSON.stringify(res)}${trace}`);
         }
         assertPipelineOutput(res.output, scenario);
         if (cloudStorage) {
@@ -708,6 +924,66 @@ try {
           scenario,
           status: "PASSED",
           detail: `${sec}s, image+storage hydrated, outTokens=${res.usage?.outputTokens ?? "?"}`,
+        });
+      }
+
+      if (scenario === "leaf-isolation-and-shape") {
+        const res = await orcha.shapeGuardPipeline.run({
+          content:
+            "Execute the shape-guard regression pipeline for Acme Corp: fetch both tax documents, run pureLeafAnalyst and two parallel dataExtractor calls, verify flat parsedDocuments with verify_flat_docs, and return the summary JSON.",
+          name: `Battle: leaf-isolation-and-shape (${activeProfile.id})`,
+          metadata: { scenario, profile: activeProfile.id },
+        }).result;
+
+        if (res.status !== "completed") {
+          const trace = await dumpFailedSessionTrace("shapeGuardPipeline", res.sessionId);
+          throw new Error(`Run status=${res.status}: ${JSON.stringify(res)}${trace}`);
+        }
+        const out = res.output as {
+          passed?: boolean;
+          docCount?: number;
+          leafVerdict?: string;
+          extractorCount?: number;
+        };
+        if (hasLeakedRefMarkers(JSON.stringify(out))) {
+          throw new Error("[leaf-isolation-and-shape] Leaked internal ref markers in output.");
+        }
+        if (!out?.passed || (out.docCount ?? 0) < 2) {
+          throw new Error(`[leaf-isolation-and-shape] Flat doc verification failed: ${JSON.stringify(out)}`);
+        }
+
+        // Verify pureLeafAnalyst ran in 1 clean turn with ZERO workspace tool calls
+        const leafDirFiles = await readdir(resolve(isolatedStorageDir, "pureLeafAnalyst")).catch(() => []);
+        const leafJsonls = leafDirFiles.filter((f) => f.endsWith(".jsonl"));
+        if (leafJsonls.length === 0) {
+          throw new Error("[leaf-isolation-and-shape] Expected pureLeafAnalyst child session JSONL.");
+        }
+        const leafEvents = (
+          await readFile(resolve(isolatedStorageDir, "pureLeafAnalyst", leafJsonls[0]), "utf8")
+        )
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { type: string; data?: { role?: string; content?: Array<{ type?: string; name?: string }> } });
+        const leafAssistantTurns = leafEvents.filter(
+          (e) => e.type === "message.created" && e.data?.role === "assistant",
+        );
+        const leafToolCalls = leafAssistantTurns.flatMap((e) =>
+          (e.data?.content ?? []).filter((part) => part.type === "tool_call"),
+        );
+        if (leafToolCalls.length > 0) {
+          throw new Error(
+            `[leaf-isolation-and-shape] Tool-less leaf subagent unexpectedly called tools: ${leafToolCalls.map((c) => c.name).join(", ")}`,
+          );
+        }
+
+        if (cloudStorage) {
+          await orcha.flushCloudStorage({ timeoutMs: 60_000 });
+        }
+        const sec = ((Date.now() - started) / 1000).toFixed(1);
+        scenarioResults.push({
+          scenario,
+          status: "PASSED",
+          detail: `${sec}s, leafTurns=${leafAssistantTurns.length}, flatDocs=${out.docCount}, outTokens=${res.usage?.outputTokens ?? "?"}`,
         });
       }
     } catch (error) {

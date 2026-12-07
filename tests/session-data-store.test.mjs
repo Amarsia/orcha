@@ -1209,3 +1209,493 @@ test("CloudSessionDataStore syncs mutations to Amarsia Cloud and hydrates cold s
     globalThis.fetch = originalFetch;
   }
 });
+
+test("leaf delegated subagents stay tool-less, parallel subagents isolate storage keys, and leaked _sessionRef is stripped", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "orchajs-storage-isolation-"));
+  const usage = {
+    inputTokens: 10,
+    outputTokens: 10,
+    reasoningTokens: null,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+  };
+
+  // ~4 KB Tier-2 medium payload (between 2 KB and 64 KB)
+  const mediumDoc = {
+    documentType: "profit_loss",
+    fields: Object.fromEntries(
+      Array.from({ length: 120 }, (_, i) => [`line_item_${i}`, i * 100]),
+    ),
+  };
+
+  let leafRequestCaptured = null;
+  let strictValidatorCaptured = null;
+  let parentTurn = 0;
+  let workerCallCount = 0;
+
+  try {
+    const bundle = {
+      schemaVersion: 1,
+      actionRuntime: "native",
+      agents: {
+        orchestrator: {
+          key: "orchestrator",
+          name: "Orchestrator",
+          description: "Coordinates workers, leaf analyst, and strict validator.",
+          provider: "openai",
+          model: "orch-model",
+          outputType: "json",
+          outputSchema: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              doc: {
+                type: "object",
+                properties: {
+                  documentType: { type: "string" },
+                  fields: { type: "object" },
+                },
+                required: ["documentType", "fields"],
+                additionalProperties: false,
+              },
+              workerResults: { type: "array", items: { type: "string" } },
+              leafSummary: { type: "string" },
+            },
+            required: ["ok", "doc", "workerResults", "leafSummary"],
+            additionalProperties: false,
+          },
+          systemPrompt: "Coordinate pipeline.",
+          actions: {
+            fetch_doc: {
+              name: "fetch_doc",
+              description: "Fetch medium document.",
+              execution: "local",
+              sourceHash: "h-fetch-doc",
+              parameters: { type: "object", properties: {}, additionalProperties: false },
+              source: `
+                var __orchaActionModule = {
+                  default: async () => (${JSON.stringify(mediumDoc)}),
+                };
+              `,
+            },
+            validate_strict_doc: {
+              name: "validate_strict_doc",
+              description: "Validate strict document shape.",
+              execution: "local",
+              sourceHash: "h-strict-doc",
+              parameters: {
+                type: "object",
+                properties: {
+                  doc: {
+                    type: "object",
+                    properties: {
+                      documentType: { type: "string" },
+                      fields: { type: "object" },
+                    },
+                    required: ["documentType", "fields"],
+                    additionalProperties: false,
+                  },
+                },
+                required: ["doc"],
+                additionalProperties: false,
+              },
+              source: `
+                var __orchaActionModule = {
+                  default: async (params) => {
+                    globalThis.__orchaStrictValidatorCapture = params;
+                    return { valid: true, hasSessionRef: "_sessionRef" in params.doc };
+                  },
+                };
+              `,
+            },
+          },
+          skills: {},
+          evaluations: {},
+          mcpServers: {},
+          subagents: {
+            leafAnalyst: {
+              key: "leafAnalyst",
+              name: "Leaf Analyst",
+              description: "Pure JSON analysis subagent with zero tools.",
+              provider: "openai",
+              model: "leaf-model",
+              outputType: "json",
+              outputSchema: {
+                type: "object",
+                properties: {
+                  summary: { type: "string" },
+                  metrics: { type: "object" },
+                },
+                required: ["summary", "metrics"],
+                additionalProperties: false,
+              },
+              systemPrompt: "Analyze the input and return JSON.",
+              actions: {},
+              skills: {},
+              evaluations: {},
+              mcpServers: {},
+              subagents: {},
+            },
+            parallelWorker: {
+              key: "parallelWorker",
+              name: "Parallel Worker",
+              description: "Worker subagent with its own action and workspace.",
+              provider: "openai",
+              model: "worker-model",
+              outputType: "json",
+              outputSchema: {
+                type: "object",
+                properties: {
+                  tag: { type: "string" },
+                  parentSeen: { type: "boolean" },
+                },
+                required: ["tag", "parentSeen"],
+                additionalProperties: false,
+              },
+              systemPrompt: "Fetch item and save working note.",
+              actions: {
+                fetch_item: {
+                  name: "fetch_item",
+                  description: "Fetch worker-specific Tier-2 payload.",
+                  execution: "local",
+                  sourceHash: "h-fetch-item",
+                  parameters: {
+                    type: "object",
+                    properties: { tag: { type: "string" } },
+                    required: ["tag"],
+                    additionalProperties: false,
+                  },
+                  source: `
+                    var __orchaActionModule = {
+                      default: async (params, ctx) => {
+                        const parentDoc = await ctx.storage?.get("action:fetch_doc:1");
+                        const payload = {
+                          tag: params.tag,
+                          parentSeen: Boolean(parentDoc && parentDoc.documentType === "profit_loss"),
+                          padding: "x".repeat(2600),
+                        };
+                        return payload;
+                      },
+                    };
+                  `,
+                },
+              },
+              skills: {},
+              evaluations: {},
+              mcpServers: {},
+              subagents: {},
+            },
+          },
+        },
+      },
+    };
+
+    globalThis.__orchaStrictValidatorCapture = undefined;
+
+    const client = createOrcha(
+      () => bundle,
+      async (_provider, _config, request) => {
+        if (request.model === "leaf-model") {
+          leafRequestCaptured = request;
+          return {
+            responseId: "leaf_1",
+            stopReason: "end_turn",
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  summary: "Analyzed cleanly in one turn",
+                  metrics: { lineItems: 120 },
+                }),
+              },
+            ],
+            toolCalls: [],
+            output: {
+              summary: "Analyzed cleanly in one turn",
+              metrics: { lineItems: 120 },
+            },
+            usage,
+          };
+        }
+
+        if (request.model === "worker-model") {
+          // Ensure worker does NOT see parent's stored keys in its system prompt
+          assert.equal(
+            request.systemPrompt.includes("action:fetch_doc:1"),
+            false,
+            "Child subagent prompt must not expose parent storage keys",
+          );
+          const firstUser = String(
+            typeof request.messages[0].content === "string"
+              ? request.messages[0].content
+              : request.messages[0].content.map((p) => p.text ?? "").join(""),
+          );
+          const tag = firstUser.includes("ALPHA") ? "ALPHA" : "BETA";
+          if (request.messages.length === 1) {
+            workerCallCount += 1;
+            return {
+              responseId: `worker_call_${workerCallCount}`,
+              stopReason: "tool_use",
+              content: [
+                {
+                  type: "tool_call",
+                  callId: `w_fetch_${tag}`,
+                  name: "fetch_item",
+                  arguments: { tag },
+                },
+              ],
+              toolCalls: [
+                {
+                  callId: `w_fetch_${tag}`,
+                  name: "fetch_item",
+                  arguments: { tag },
+                },
+              ],
+              usage,
+            };
+          }
+          if (request.messages.length === 3) {
+            // Both parallel workers write to the SAME key name "working_doc"
+            return {
+              responseId: `worker_write_${tag}`,
+              stopReason: "tool_use",
+              content: [
+                {
+                  type: "tool_call",
+                  callId: `w_write_${tag}`,
+                  name: "session_write",
+                  arguments: {
+                    key: "working_doc",
+                    content: JSON.stringify({ tag }),
+                  },
+                },
+              ],
+              toolCalls: [
+                {
+                  callId: `w_write_${tag}`,
+                  name: "session_write",
+                  arguments: {
+                    key: "working_doc",
+                    content: JSON.stringify({ tag }),
+                  },
+                },
+              ],
+              usage,
+            };
+          }
+          // Read back from own isolated action:fetch_item:1 — must match THIS worker's tag!
+          const actionResultMsg = request.messages[2];
+          const actionOut = actionResultMsg.results[0].output;
+          assert.equal(actionOut.tag, tag);
+          return {
+            responseId: `worker_done_${tag}`,
+            stopReason: "end_turn",
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  tag: { ref: "session://working_doc#/tag" },
+                  parentSeen: actionOut.parentSeen,
+                }),
+              },
+            ],
+            toolCalls: [],
+            output: {
+              tag: { ref: "session://working_doc#/tag" },
+              parentSeen: actionOut.parentSeen,
+            },
+            usage,
+          };
+        }
+
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return {
+            responseId: "p1",
+            stopReason: "tool_use",
+            content: [
+              {
+                type: "tool_call",
+                callId: "c_fetch",
+                name: "fetch_doc",
+                arguments: {},
+              },
+            ],
+            toolCalls: [{ callId: "c_fetch", name: "fetch_doc", arguments: {} }],
+            usage,
+          };
+        }
+
+        if (parentTurn === 2) {
+          const toolMsg = request.messages.at(-1);
+          const fetchedWithRef = toolMsg.results[0].output;
+          assert.equal(fetchedWithRef._sessionRef, "session://action:fetch_doc:1");
+
+          // Call leafAnalyst with hydrated Tier-2 json ref, TWO parallel workers,
+          // AND strict validator passing an inline copy that still carries `_sessionRef`!
+          return {
+            responseId: "p2",
+            stopReason: "tool_use",
+            content: [
+              {
+                type: "tool_call",
+                callId: "c_leaf",
+                name: "run_agent",
+                arguments: {
+                  agent: "leafAnalyst",
+                  content: [
+                    { type: "text", text: "Analyze this document:" },
+                    { type: "json", data: { ref: "session://action:fetch_doc:1" } },
+                  ],
+                },
+              },
+              {
+                type: "tool_call",
+                callId: "c_w1",
+                name: "run_agent",
+                arguments: {
+                  agent: "parallelWorker",
+                  content: [{ type: "text", text: "Process ALPHA" }],
+                },
+              },
+              {
+                type: "tool_call",
+                callId: "c_w2",
+                name: "run_agent",
+                arguments: {
+                  agent: "parallelWorker",
+                  content: [{ type: "text", text: "Process BETA" }],
+                },
+              },
+              {
+                type: "tool_call",
+                callId: "c_strict",
+                name: "validate_strict_doc",
+                arguments: {
+                  doc: fetchedWithRef,
+                },
+              },
+            ],
+            toolCalls: [
+              {
+                callId: "c_leaf",
+                name: "run_agent",
+                arguments: {
+                  agent: "leafAnalyst",
+                  content: [
+                    { type: "text", text: "Analyze this document:" },
+                    { type: "json", data: { ref: "session://action:fetch_doc:1" } },
+                  ],
+                },
+              },
+              {
+                callId: "c_w1",
+                name: "run_agent",
+                arguments: {
+                  agent: "parallelWorker",
+                  content: [{ type: "text", text: "Process ALPHA" }],
+                },
+              },
+              {
+                callId: "c_w2",
+                name: "run_agent",
+                arguments: {
+                  agent: "parallelWorker",
+                  content: [{ type: "text", text: "Process BETA" }],
+                },
+              },
+              {
+                callId: "c_strict",
+                name: "validate_strict_doc",
+                arguments: {
+                  doc: fetchedWithRef,
+                },
+              },
+            ],
+            usage,
+          };
+        }
+
+        if (parentTurn === 3) {
+          const toolMsg = request.messages.at(-1);
+          const strictRes = toolMsg.results.find((r) => r.callId === "c_strict");
+          assert.equal(strictRes.isError, undefined);
+          assert.deepEqual(strictRes.output, { valid: true, hasSessionRef: false });
+
+          const w1Res = toolMsg.results.find((r) => r.callId === "c_w1").output.output;
+          const w2Res = toolMsg.results.find((r) => r.callId === "c_w2").output.output;
+          assert.equal(w1Res.tag, "ALPHA");
+          assert.equal(w2Res.tag, "BETA");
+          assert.equal(w1Res.parentSeen, true);
+          assert.equal(w2Res.parentSeen, true);
+
+          // Final output also intentionally includes a copied `_sessionRef` to verify stripping!
+          const finalJson = {
+            ok: true,
+            doc: {
+              _sessionRef: "session://action:fetch_doc:1",
+              documentType: "profit_loss",
+              fields: { ref: "session://action:fetch_doc:1#/fields" },
+            },
+            workerResults: [w1Res.tag, w2Res.tag],
+            leafSummary: "Analyzed cleanly in one turn",
+          };
+          return {
+            responseId: "p3",
+            stopReason: "end_turn",
+            content: [{ type: "text", text: JSON.stringify(finalJson) }],
+            toolCalls: [],
+            output: finalJson,
+            usage,
+          };
+        }
+
+        throw new Error(`Unexpected parent turn ${parentTurn}`);
+      },
+      nodeRuntimePlatform,
+    );
+
+    client.init({
+      root,
+      providers: { openai: "test-key" },
+      storage: { directory: ".orcha/sessions" },
+      agents: { orchestrator: "./orchestrator" },
+    });
+
+    const result = await client.orchestrator.run("Execute isolated pipeline.").result;
+    assert.equal(result.status, "completed");
+
+    // 1. Leaf subagent received ZERO workspace tools, ZERO workspace prompt, and unmodified outputSchema
+    assert.ok(leafRequestCaptured, "Leaf subagent should have been called");
+    assert.deepEqual(
+      leafRequestCaptured.tools,
+      [],
+      "Tool-less leaf subagent must not receive session workspace tools",
+    );
+    assert.equal(
+      leafRequestCaptured.systemPrompt.includes("## Session workspace"),
+      false,
+      "Tool-less leaf subagent must not receive parent workspace prompt",
+    );
+    assert.equal(
+      Array.isArray(leafRequestCaptured.outputSchema.properties.metrics.anyOf),
+      false,
+      "Tool-less leaf subagent outputSchema must stay unwrapped",
+    );
+
+    // 2. Strict validator received clean doc without `_sessionRef`
+    strictValidatorCaptured = globalThis.__orchaStrictValidatorCapture;
+    assert.equal("_sessionRef" in strictValidatorCaptured.doc, false);
+    assert.equal(strictValidatorCaptured.doc.documentType, "profit_loss");
+
+    // 3. Final output has clean hydrated doc without `_sessionRef` and distinct parallel worker tags
+    assert.equal("_sessionRef" in result.output.doc, false);
+    assert.equal(result.output.doc.fields.line_item_119, 11900);
+    assert.deepEqual(result.output.workerResults, ["ALPHA", "BETA"]);
+
+    await client.close();
+  } finally {
+    delete globalThis.__orchaStrictValidatorCapture;
+    await rm(root, { recursive: true, force: true });
+  }
+});

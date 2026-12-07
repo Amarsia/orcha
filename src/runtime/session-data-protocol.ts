@@ -350,8 +350,10 @@ export async function hydrateSessionRefs<T = unknown>(
 ): Promise<{
   hydrated: T;
   resolvedCount: number;
+  strippedCount: number;
 }> {
   let resolvedCount = 0;
+  let strippedCount = 0;
 
   async function walk(node: unknown, depth: number): Promise<unknown> {
     if (depth > 32) {
@@ -387,13 +389,24 @@ export async function hydrateSessionRefs<T = unknown>(
 
     const result: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(node)) {
+      // Strip Orcha's internal `_sessionRef` metadata tag if the model copied
+      // a Tier-2 inline tool response verbatim into a downstream tool argument,
+      // `session_write` payload, or final JSON response.
+      if (
+        key === "_sessionRef" &&
+        typeof entry === "string" &&
+        entry.trim().startsWith(SESSION_URI_SCHEME)
+      ) {
+        strippedCount += 1;
+        continue;
+      }
       result[key] = await walk(entry, depth + 1);
     }
     return result;
   }
 
   const hydrated = (await walk(cloneJsonValue(value), 0)) as T;
-  return { hydrated, resolvedCount };
+  return { hydrated, resolvedCount, strippedCount };
 }
 
 /**
@@ -458,6 +471,7 @@ export async function applyTieredPayloadStorage(
     offloaded: false,
     llmPayload: {
       _sessionRef: uri,
+      _sessionRefNote: `URI "${uri}" points directly to the value below — reference it as { "ref": "${uri}" } (do NOT append "#/value").`,
       value,
     },
     sizeBytes,
@@ -593,8 +607,13 @@ export function buildSessionStoragePromptSection(
 ): string {
   const lines = [
     "## Session workspace",
-    `Large inputs, tool results, and subagent outputs are automatically saved in this session's shared JSON workspace and tagged with \`_sessionRef\` (\`${SESSION_URI_SCHEME}<key>\`). You can also inspect or store intermediate JSON with \`${SESSION_LIST_TOOL}\`, \`${SESSION_READ_TOOL}\`, \`${SESSION_WRITE_TOOL}\`, and \`${SESSION_DELETE_TOOL}\`.`,
-    `To pass stored data into any tool argument, subagent \`json\` block, or your final JSON response without copying it, put a reference object directly in that field using only URIs shown in \`_sessionRef\` or listed below: \`{ "ref": "${SESSION_URI_SCHEME}<key>" }\` or with a JSON Pointer \`{ "ref": "${SESSION_URI_SCHEME}<key>#/field" }\`. Orcha resolves all \`ref\` objects automatically before running tools or returning your response. NEVER copy or re-emit large arrays or objects that carry \`_sessionRef\` or \`_offloaded\`.`,
+    `Large inputs, tool results, and subagent outputs are automatically saved in this session's JSON workspace and tagged with \`_sessionRef\` (\`${SESSION_URI_SCHEME}<key>\`). You can also inspect or store intermediate JSON with \`${SESSION_LIST_TOOL}\`, \`${SESSION_READ_TOOL}\`, \`${SESSION_WRITE_TOOL}\`, and \`${SESSION_DELETE_TOOL}\`.`,
+    `To pass stored data into any tool argument, subagent \`json\` block, or your final JSON response without re-typing it, place \`{ "ref": "${SESSION_URI_SCHEME}<key>" }\` or a JSON Pointer \`{ "ref": "${SESSION_URI_SCHEME}<key>#/field" }\` directly in that property using only URIs shown in \`_sessionRef\` or listed below. Orcha hydrates all \`ref\` objects automatically before executing tools or returning your response. Prefer \`ref\` over copying large arrays or objects that carry \`_sessionRef\` or \`_offloaded\`.`,
+    "Strict fidelity rules:",
+    '- Preserve the EXACT parameter/output shape and nesting expected by each tool, subagent, and your instructions. NEVER invent extra wrapper keys (such as `{ "data": { "ref": ... } }`) just to hold a reference. If an object needs sibling keys alongside stored fields (for example `{ "documentType": "profit_loss", "fields": ... }`), point the JSON Pointer directly at the expected sub-property (`"fields": { "ref": "session://...#/profit_loss/fields" }`) or pass the exact expected shape inline.',
+    "- When calling `run_agent`, still follow ALL formatting, header, and context requirements from your instructions — never omit required metadata or session parameters when attaching `json` ref blocks.",
+    `- Only call \`${SESSION_READ_TOOL}\` for \`_offloaded\` entries or keys whose contents are not already inline in this conversation.`,
+    `- Do not copy internal \`_sessionRef\` fields into user data; only use \`${SESSION_WRITE_TOOL}\` when you genuinely need to save a reusable JSON artifact.`,
   ];
 
   if (entries.length > 0) {
@@ -671,6 +690,9 @@ function formatReadResult(
 
   const sizeBytes = measureJsonBytes(value);
   if (sizeBytes > SESSION_DATA_READ_MAX_BYTES) {
+    const pointerRef = options.pointer
+      ? `${uri}#${options.pointer.startsWith("/") ? options.pointer : `/${options.pointer}`}`
+      : uri;
     return {
       uri,
       key: options.key,
@@ -678,7 +700,7 @@ function formatReadResult(
       truncated: true,
       sizeBytes,
       summary: summarizeStoredValue(value, sizeBytes),
-      hint: "Value exceeds the single-read limit; specify a narrower JSON Pointer (or offset/limit for arrays/strings) to read a slice.",
+      hint: `Value exceeds the single-read limit. You do NOT need to read it to forward it — pass { "ref": "${pointerRef}" } directly into tool arguments or your final JSON. Only use a narrower pointer or offset/limit if you need to inspect specific fields.`,
     };
   }
 

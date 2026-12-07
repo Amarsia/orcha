@@ -475,6 +475,45 @@ export function createSessionDataHandle(
   };
 }
 
+/**
+ * Wraps a child session's own `SessionDataHandle` so all writes and `list()`
+ * remain strictly isolated to the child session (preventing key collisions
+ * between parent, nested, and parallel sibling subagents AND keeping parent
+ * keys out of child prompts), while `get()` and `resolvePath()` transparently
+ * fall back read-only to `parentHandle` when an explicit parent reference is
+ * requested.
+ */
+export function createScopedSessionDataHandle(
+  ownHandle: SessionDataHandle,
+  parentHandle?: SessionDataHandle,
+): SessionDataHandle {
+  if (!parentHandle || parentHandle.sessionId === ownHandle.sessionId) {
+    return ownHandle;
+  }
+  return {
+    sessionId: ownHandle.sessionId,
+    async get(key) {
+      const own = await ownHandle.get(key);
+      if (own !== undefined) {
+        return own;
+      }
+      return parentHandle.get(key);
+    },
+    set: (key, value) => ownHandle.set(key, value),
+    patch: (key, path, value) => ownHandle.patch(key, path, value),
+    delete: (key) => ownHandle.delete(key),
+    list: () => ownHandle.list(),
+    async resolvePath(refPath) {
+      const own = await ownHandle.resolvePath(refPath);
+      if (own.found) {
+        return own;
+      }
+      return parentHandle.resolvePath(refPath);
+    },
+    clear: () => ownHandle.clear(),
+  };
+}
+
 interface StoredMemoryRecord {
   value: unknown;
   meta: SessionDataEntryMeta;
