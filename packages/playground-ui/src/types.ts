@@ -69,6 +69,37 @@ export interface SessionEvent {
   data: Record<string, unknown>;
 }
 
+export type SessionDataValueKind =
+  | "object"
+  | "array"
+  | "string"
+  | "number"
+  | "boolean"
+  | "null";
+
+export interface SessionDataEntryMeta {
+  key: string;
+  sizeBytes: number;
+  kind: SessionDataValueKind;
+  topLevelKeys?: string[];
+  itemCount?: number;
+  updatedAt: string;
+}
+
+export interface SessionDataListResponse {
+  rootSessionId: string;
+  entries: SessionDataEntryMeta[];
+}
+
+export interface SessionDataEntryResponse {
+  rootSessionId: string;
+  key: string;
+  subPath?: string;
+  found: boolean;
+  value: unknown;
+  meta?: SessionDataEntryMeta;
+}
+
 export interface AgentTest {
   agent: string;
   name: string;
@@ -114,7 +145,9 @@ export interface TranscriptTab {
   agent: string;
   sessionId: string;
   label: string;
-  kind: "parent" | "subagent";
+  kind: "parent" | "subagent" | "storage";
   parentSessionId?: string;
   parentAgent?: string;
+  storageRef?: string;
+  storageSourceKind?: "parent" | "subagent";
 }
