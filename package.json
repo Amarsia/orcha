@@ -1,6 +1,6 @@
 {
   "name": "orchajs",
-  "version": "0.31.0",
+  "version": "1.0.0",
   "description": "Build AI agents in JavaScript & TypeScript — works in Node.js, Next.js, React, React Native, Hono, Deno & Bun.",
   "author": {
     "name": "Amarsia",
@@ -198,7 +198,7 @@
     "@google/genai": ">=2.22.0 <3",
     "@jitl/quickjs-singlefile-cjs-release-sync": ">=0.32.0 <0.33",
     "@modelcontextprotocol/sdk": ">=1.32.1 <2",
-    "@orchajs/playground-ui": ">=0.2.5",
+    "@orchajs/playground-ui": ">=0.3.0",
     "@react-native-async-storage/async-storage": ">=2 <3",
     "better-sqlite3": ">=11.10.0 <12",
     "chokidar": ">=4 <5",
