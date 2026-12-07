@@ -1,5 +1,11 @@
 # @orchajs/playground-ui
 
+## 0.3.0
+
+### Minor Changes
+
+- [#159](https://github.com/Amarsia/orcha/pull/159) [`9838f7d`](https://github.com/Amarsia/orcha/commit/9838f7d81acd61a766c46eaa2e9606f1a661d10e) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Add per-session storage inspection, expandable/collapsible JSONL payloads, inline and workspace-tab storage reference viewing, local timestamps across session headers and history items, and an expanded JSON composer in the Orcha Playground.
+
 ## 0.2.5
 
 ### Patch Changes
