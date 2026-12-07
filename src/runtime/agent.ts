@@ -224,6 +224,74 @@ export class RuntimeAgent implements AgentRuntime {
     return child._subscribeSessionEvents(childSessionId, listener);
   }
 
+  /** @internal Used by the local playground to inspect session storage entries. */
+  async _listSessionData(
+    sessionId: string,
+  ): Promise<{ rootSessionId: string; entries: SessionDataEntryMeta[] }> {
+    const events = await this.#readSession(sessionId);
+    this.#assertOwnedSession(sessionId, events);
+    const rootSessionId = sessionLineage(events)?.rootSessionId ?? sessionId;
+    const entries = await this.#dataStore.list(rootSessionId);
+    return {
+      rootSessionId,
+      entries: [...entries].sort((left, right) =>
+        right.updatedAt.localeCompare(left.updatedAt),
+      ),
+    };
+  }
+
+  /** @internal Used by the local playground to resolve a session storage key or URI. */
+  async _getSessionData(
+    sessionId: string,
+    refPath: string,
+  ): Promise<{
+    rootSessionId: string;
+    key: string;
+    subPath?: string;
+    found: boolean;
+    value: unknown;
+    meta?: SessionDataEntryMeta;
+  }> {
+    const events = await this.#readSession(sessionId);
+    this.#assertOwnedSession(sessionId, events);
+    const rootSessionId = sessionLineage(events)?.rootSessionId ?? sessionId;
+    const resolved = await this.#dataStore.resolvePath(rootSessionId, refPath);
+    const entries = await this.#dataStore.list(rootSessionId);
+    const meta = entries.find((entry) => entry.key === resolved.key);
+    return {
+      rootSessionId,
+      key: resolved.key,
+      ...(resolved.subPath !== undefined ? { subPath: resolved.subPath } : {}),
+      found: resolved.found,
+      value: resolved.value,
+      ...(meta ? { meta } : {}),
+    };
+  }
+
+  /** @internal Used by the local playground to inspect a subagent's shared session storage. */
+  async _listSubagentSessionData(
+    childSessionId: string,
+  ): Promise<{ rootSessionId: string; entries: SessionDataEntryMeta[] }> {
+    const child = await this.#ownedChild(undefined, childSessionId);
+    return child._listSessionData(childSessionId);
+  }
+
+  /** @internal Used by the local playground to resolve a storage reference from a subagent view. */
+  async _getSubagentSessionData(
+    childSessionId: string,
+    refPath: string,
+  ): Promise<{
+    rootSessionId: string;
+    key: string;
+    subPath?: string;
+    found: boolean;
+    value: unknown;
+    meta?: SessionDataEntryMeta;
+  }> {
+    const child = await this.#ownedChild(undefined, childSessionId);
+    return child._getSessionData(childSessionId, refPath);
+  }
+
   run(input: AgentInput | AgentContentInput): Execution {
     return this.#run(input);
   }

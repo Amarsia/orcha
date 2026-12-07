@@ -2,6 +2,8 @@ import type {
   AgentSource,
   AgentSummary,
   AgentTest,
+  SessionDataEntryResponse,
+  SessionDataListResponse,
   SessionEvent,
   SessionSnapshot,
   TestReport,
@@ -45,6 +47,44 @@ export async function getSubagentEvents(
       `/api/agents/${encodeURIComponent(parentAgent)}/subagents/${encodeURIComponent(childSessionId)}/events`,
     )
   ).events;
+}
+
+export function listSessionStorage(
+  agent: string,
+  sessionId: string,
+  kind: "parent" | "subagent" = "parent",
+): Promise<SessionDataListResponse> {
+  const path =
+    kind === "subagent"
+      ? `/api/agents/${encodeURIComponent(agent)}/subagents/${encodeURIComponent(sessionId)}/storage`
+      : `/api/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(sessionId)}/storage`;
+  return requestJson(path);
+}
+
+export function getSessionStorageEntry(
+  agent: string,
+  sessionId: string,
+  refPath: string,
+  kind: "parent" | "subagent" = "parent",
+): Promise<SessionDataEntryResponse> {
+  const base =
+    kind === "subagent"
+      ? `/api/agents/${encodeURIComponent(agent)}/subagents/${encodeURIComponent(sessionId)}/storage/entry`
+      : `/api/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(sessionId)}/storage/entry`;
+  return requestJson(`${base}?ref=${encodeURIComponent(refPath)}`);
+}
+
+export function buildStorageRawUrl(
+  agent: string,
+  sessionId: string,
+  refPath: string,
+  kind: "parent" | "subagent" = "parent",
+): string {
+  const base =
+    kind === "subagent"
+      ? `/api/agents/${encodeURIComponent(agent)}/subagents/${encodeURIComponent(sessionId)}/storage/raw`
+      : `/api/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(sessionId)}/storage/raw`;
+  return `${base}?ref=${encodeURIComponent(refPath)}`;
 }
 
 export async function listAgentTests(agent: string): Promise<AgentTest[]> {

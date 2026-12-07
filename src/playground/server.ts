@@ -129,6 +129,7 @@ export async function startPlayground(
       }
       void Promise.all([
         watcher.close(),
+        orcha.close().catch(() => undefined),
         new Promise<void>((resolveClosed) => {
           server.close(() => resolveClosed());
         }),
@@ -353,6 +354,44 @@ async function routeRequest(context: RouteContext): Promise<void> {
       return;
     }
     if (
+      method === "GET" &&
+      segments.length === 6 &&
+      segments[5] === "storage"
+    ) {
+      sendJson(response, 200, await agent._listSessionData(sessionId));
+      return;
+    }
+    if (
+      method === "GET" &&
+      segments.length === 7 &&
+      segments[5] === "storage" &&
+      (segments[6] === "entry" || segments[6] === "raw")
+    ) {
+      const refPath =
+        url.searchParams.get("ref") ?? url.searchParams.get("key") ?? "";
+      if (!refPath.trim()) {
+        throw new HttpError(400, "Query parameter 'ref' or 'key' is required.");
+      }
+      let result;
+      try {
+        result = await agent._getSessionData(sessionId, refPath);
+      } catch (error) {
+        throw new HttpError(
+          400,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      if (segments[6] === "raw") {
+        if (!result.found) {
+          throw new HttpError(404, `Storage reference "${refPath}" not found.`);
+        }
+        sendPrettyJson(response, 200, result.value);
+        return;
+      }
+      sendJson(response, 200, result);
+      return;
+    }
+    if (
       method === "POST" &&
       segments.length === 6 &&
       segments[5] === "pause"
@@ -360,6 +399,54 @@ async function routeRequest(context: RouteContext): Promise<void> {
       sendJson(response, 200, await agent.pause(sessionId));
       return;
     }
+  }
+
+  if (
+    method === "GET" &&
+    segments.length === 6 &&
+    segments[0] === "api" &&
+    segments[1] === "agents" &&
+    segments[3] === "subagents" &&
+    segments[5] === "storage"
+  ) {
+    const agent = getAgent(segments[2]);
+    sendJson(response, 200, await agent._listSubagentSessionData(segments[4]));
+    return;
+  }
+
+  if (
+    method === "GET" &&
+    segments.length === 7 &&
+    segments[0] === "api" &&
+    segments[1] === "agents" &&
+    segments[3] === "subagents" &&
+    segments[5] === "storage" &&
+    (segments[6] === "entry" || segments[6] === "raw")
+  ) {
+    const agent = getAgent(segments[2]);
+    const refPath =
+      url.searchParams.get("ref") ?? url.searchParams.get("key") ?? "";
+    if (!refPath.trim()) {
+      throw new HttpError(400, "Query parameter 'ref' or 'key' is required.");
+    }
+    let result;
+    try {
+      result = await agent._getSubagentSessionData(segments[4], refPath);
+    } catch (error) {
+      throw new HttpError(
+        400,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    if (segments[6] === "raw") {
+      if (!result.found) {
+        throw new HttpError(404, `Storage reference "${refPath}" not found.`);
+      }
+      sendPrettyJson(response, 200, result.value);
+      return;
+    }
+    sendJson(response, 200, result);
+    return;
   }
 
   if (
@@ -812,6 +899,21 @@ function sendJson(
     "cache-control": "no-store",
   });
   response.end(JSON.stringify(value));
+}
+
+function sendPrettyJson(
+  response: ServerResponse,
+  status: number,
+  value: unknown,
+): void {
+  if (response.headersSent) {
+    return;
+  }
+  response.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  });
+  response.end(JSON.stringify(value, null, 2));
 }
 
 function writeNdjson(response: ServerResponse, value: unknown): void {

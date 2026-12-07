@@ -392,16 +392,16 @@ export const EmptyState = styled("div", ({ $theme }) => ({
 }));
 
 export const Transcript = styled("div", ({ $theme }) => ({
-  maxWidth: "760px",
+  maxWidth: "980px",
   margin: "0 auto",
-  padding: `${$theme.sizing.scale600} ${$theme.sizing.scale600} ${$theme.sizing.scale900}`,
+  padding: `${$theme.sizing.scale400} ${$theme.sizing.scale500} ${$theme.sizing.scale700}`,
 }));
 
 export const Message = styled<"div", { $role?: "user" | "assistant" }>(
   "div",
   ({ $theme, $role }) => ({
-    marginBottom: $theme.sizing.scale500,
-    padding: $theme.sizing.scale500,
+    marginBottom: $theme.sizing.scale400,
+    padding: $theme.sizing.scale400,
     border: 0,
     borderRadius: $theme.borders.radius200,
     backgroundColor:
@@ -415,7 +415,8 @@ export const Message = styled<"div", { $role?: "user" | "assistant" }>(
 );
 
 export const WorkspaceTabs = styled("div", ({ $theme }) => ({
-  height: "40px",
+  height: "36px",
+  flexShrink: 0,
   display: "flex",
   alignItems: "end",
   overflowX: "auto",
@@ -426,15 +427,15 @@ export const WorkspaceTabs = styled("div", ({ $theme }) => ({
 export const WorkspaceTab = styled<"button", { $active?: boolean }>(
   "button",
   ({ $theme, $active }) => ({
-    height: "33px",
-    minWidth: "132px",
-    maxWidth: "220px",
+    height: "30px",
+    minWidth: "120px",
+    maxWidth: "240px",
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
     gap: $theme.sizing.scale300,
-    paddingLeft: $theme.sizing.scale500,
-    paddingRight: $theme.sizing.scale400,
+    paddingLeft: $theme.sizing.scale400,
+    paddingRight: $theme.sizing.scale300,
     borderTop: `1px solid ${
       $active ? $theme.colors.borderOpaque : "transparent"
     }`,

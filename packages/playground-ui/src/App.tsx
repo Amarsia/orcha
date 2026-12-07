@@ -25,6 +25,7 @@ import {
 } from "./api";
 import { AgentDetails } from "./AgentDetails";
 import { SessionWorkspace } from "./SessionWorkspace";
+import { formatFullLocalDateTime, formatLocalShortDateTime } from "./time";
 import type {
   AgentSource,
   AgentSummary,
@@ -288,6 +289,36 @@ export function App() {
     }
   };
 
+  const openStorageRef = (
+    agent: string,
+    sessionId: string,
+    refPath: string,
+    sourceKind: "parent" | "subagent",
+  ) => {
+    const normalizedRef = refPath.startsWith("session://")
+      ? refPath
+      : `session://${refPath}`;
+    const shortLabel = normalizedRef.replace(/^session:\/\//, "");
+    const id = `storage:${sessionId}:${normalizedRef}`;
+    setWorkspaceTabs((current) =>
+      current.some((tab) => tab.id === id)
+        ? current
+        : [
+            ...current,
+            {
+              id,
+              agent,
+              sessionId,
+              label: shortLabel,
+              kind: "storage",
+              storageRef: normalizedRef,
+              storageSourceKind: sourceKind,
+            },
+          ],
+    );
+    setActiveTabId(id);
+  };
+
   const execute = async (
     tab: TranscriptTab,
     body: Record<string, unknown>,
@@ -531,9 +562,9 @@ export function App() {
                   onClick={() => void openSession(session)}
                 >
                   <Title>{session.name ?? "Untitled session"}</Title>
-                  <Muted>
+                  <Muted title={formatFullLocalDateTime(session.updatedAt)}>
                     {session.runStatus ?? session.status} ·{" "}
-                    {formatDate(session.updatedAt)}
+                    {formatLocalShortDateTime(session.updatedAt)}
                   </Muted>
                 </NavItem>
               ))
@@ -566,6 +597,9 @@ export function App() {
         onOpenSubagent={(parentAgent, sessionId, childAgent) =>
           void openSubagent(parentAgent, sessionId, childAgent)
         }
+        onOpenStorageRef={(agent, sessionId, refPath, sourceKind) =>
+          openStorageRef(agent, sessionId, refPath, sourceKind)
+        }
         onSend={async (tab, content) => {
           await execute(tab, {
             content,
@@ -581,15 +615,6 @@ export function App() {
       />
     </AppFrame>
   );
-}
-
-function formatDate(value: string): string {
-  return new Date(value).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
