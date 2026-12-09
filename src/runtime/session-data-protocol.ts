@@ -14,6 +14,12 @@ import type {
 
 /** Payloads smaller than this stay inline only (zero storage overhead). */
 export const SESSION_DATA_INLINE_STORE_BYTES = 2 * 1024;
+/**
+ * Structured subagent outputs at or above this threshold are persisted with a
+ * `_sessionRef` (while still returned inline) so orchestrators can forward
+ * subagent results by reference without manually copying them into `session_write`.
+ */
+export const SESSION_DATA_SUBAGENT_INLINE_STORE_BYTES = 256;
 /** Payloads larger than this are offloaded from LLM context into session storage. */
 export const SESSION_DATA_OFFLOAD_BYTES = 64 * 1024;
 /** Max serialized size returned from a single `session_read` call. */
@@ -115,7 +121,7 @@ export function sessionStorageToolDefinitions(): ProviderToolDefinition[] {
     {
       name: SESSION_WRITE_TOOL,
       description:
-        'Save a JSON value under a key in the session workspace so this agent, subagents, or actions can reuse it via { "ref": "session://<key>" }.',
+        'Save a JSON value under a key in the session workspace so this agent, subagents, or actions can reuse it via { "ref": "session://<key>" }. You can compose existing stored entries inside "content" using { "ref": "session://<key>" } or JSON Pointers without copying data.',
       parameters: {
         type: "object",
         properties: {
@@ -125,9 +131,8 @@ export function sessionStorageToolDefinitions(): ProviderToolDefinition[] {
               'Key name (letters, numbers, ":", "_", or "-", for example "working_plan" or "draft_report").',
           },
           content: {
-            type: "string",
             description:
-              'Valid JSON string to save under this key (for example "{\\"summary\\": \\"ok\\"}" or "[1,2,3]").',
+              'JSON value (object, array, or valid JSON string) to save under this key. May contain { "ref": "session://<key>" } references to compose stored entries without re-typing them.',
           },
         },
         required: ["key", "content"],
@@ -420,14 +425,16 @@ export async function applyTieredPayloadStorage(
   key: string,
   value: unknown,
   dataHandle: SessionDataHandle,
+  options?: { minStoreBytes?: number },
 ): Promise<{
   stored: boolean;
   offloaded: boolean;
   llmPayload: unknown;
   sizeBytes: number;
 }> {
+  const minStoreBytes = options?.minStoreBytes ?? SESSION_DATA_INLINE_STORE_BYTES;
   const sizeBytes = measureJsonBytes(value);
-  if (sizeBytes < SESSION_DATA_INLINE_STORE_BYTES) {
+  if (sizeBytes < minStoreBytes) {
     return {
       stored: false,
       offloaded: false,
@@ -501,14 +508,20 @@ export async function executeSessionStorageTool(
       case SESSION_WRITE_TOOL: {
         const rawKey = requiredStringArg(args.key, "key");
         const { key } = splitStorageReference(rawKey);
-        const content = requiredStringArg(args.content, "content");
+        if (args.content === undefined) {
+          throw new Error(`Missing required "content" parameter.`);
+        }
         let parsed: unknown;
-        try {
-          parsed = JSON.parse(content);
-        } catch (error) {
-          throw new Error(
-            `${SESSION_WRITE_TOOL} "content" must be valid JSON: ${error instanceof Error ? error.message : String(error)}`,
-          );
+        if (typeof args.content === "string") {
+          try {
+            parsed = JSON.parse(args.content);
+          } catch (error) {
+            throw new Error(
+              `${SESSION_WRITE_TOOL} "content" must be valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        } else {
+          parsed = args.content;
         }
         const { hydrated } = await hydrateSessionRefs(
           parsed,
@@ -602,34 +615,36 @@ export async function executeSessionStorageTool(
   }
 }
 
-export function buildSessionStoragePromptSection(
-  entries: SessionDataEntryMeta[],
-): string {
-  const lines = [
+export function buildSessionStoragePromptSection(): string {
+  return [
     "## Session workspace",
-    `Large inputs, tool results, and subagent outputs are automatically saved in this session's JSON workspace and tagged with \`_sessionRef\` (\`${SESSION_URI_SCHEME}<key>\`). You can also inspect or store intermediate JSON with \`${SESSION_LIST_TOOL}\`, \`${SESSION_READ_TOOL}\`, \`${SESSION_WRITE_TOOL}\`, and \`${SESSION_DELETE_TOOL}\`.`,
-    `To pass stored data into any tool argument, subagent \`json\` block, or your final JSON response without re-typing it, place \`{ "ref": "${SESSION_URI_SCHEME}<key>" }\` or a JSON Pointer \`{ "ref": "${SESSION_URI_SCHEME}<key>#/field" }\` directly in that property using only URIs shown in \`_sessionRef\` or listed below. Orcha hydrates all \`ref\` objects automatically before executing tools or returning your response. Prefer \`ref\` over copying large arrays or objects that carry \`_sessionRef\` or \`_offloaded\`.`,
+    `Large inputs, tool results, and structured subagent outputs are automatically saved in this session's JSON workspace and tagged with \`_sessionRef\` (\`${SESSION_URI_SCHEME}<key>\`). You can also inspect or store intermediate JSON with \`${SESSION_LIST_TOOL}\`, \`${SESSION_READ_TOOL}\`, \`${SESSION_WRITE_TOOL}\`, and \`${SESSION_DELETE_TOOL}\`.`,
+    `To pass stored data into any tool argument, subagent \`json\` block, \`${SESSION_WRITE_TOOL}\` composition, or your final JSON response without re-typing it, place \`{ "ref": "${SESSION_URI_SCHEME}<key>" }\` or a JSON Pointer \`{ "ref": "${SESSION_URI_SCHEME}<key>#/field" }\` directly in that property using only URIs shown in \`_sessionRef\` or the session workspace index. Orcha hydrates all \`ref\` objects automatically before executing tools or returning your response. NEVER manually re-type stored JSON objects or arrays that already carry \`_sessionRef\` — pass \`{ "ref": ... }\` directly (you can pass multiple refs directly into a tool call without calling \`${SESSION_WRITE_TOOL}\` first).`,
     "Strict fidelity rules:",
     '- Preserve the EXACT parameter/output shape and nesting expected by each tool, subagent, and your instructions. NEVER invent extra wrapper keys (such as `{ "data": { "ref": ... } }`) just to hold a reference. If an object needs sibling keys alongside stored fields (for example `{ "documentType": "profit_loss", "fields": ... }`), point the JSON Pointer directly at the expected sub-property (`"fields": { "ref": "session://...#/profit_loss/fields" }`) or pass the exact expected shape inline.',
-    "- When calling `run_agent`, still follow ALL formatting, header, and context requirements from your instructions — never omit required metadata or session parameters when attaching `json` ref blocks.",
+    "- When calling `run_agent`, still follow ALL formatting, wrapper tags (such as XML tags or section headers), and metadata/session parameter requirements from your instructions — place opening/closing tags and metadata in `text` blocks around each `{ \"type\": \"json\", \"data\": { \"ref\": \"...\" } }` block rather than dropping required wrappers or fields.",
     `- Only call \`${SESSION_READ_TOOL}\` for \`_offloaded\` entries or keys whose contents are not already inline in this conversation.`,
-    `- Do not copy internal \`_sessionRef\` fields into user data; only use \`${SESSION_WRITE_TOOL}\` when you genuinely need to save a reusable JSON artifact.`,
-  ];
+    `- Do not copy internal \`_sessionRef\` fields into user data; only use \`${SESSION_WRITE_TOOL}\` when you genuinely need to save a reusable JSON artifact, and compose existing entries inside it with \`{ "ref": "..." }\` rather than re-typing them.`,
+  ].join("\n");
+}
 
-  if (entries.length > 0) {
-    lines.push(
-      "Currently stored:",
-      ...entries.slice(0, 30).map((entry) => {
-        const shape = entry.topLevelKeys?.length
-          ? ` keys=[${entry.topLevelKeys.slice(0, 8).join(", ")}${entry.topLevelKeys.length > 8 ? ", …" : ""}]`
-          : entry.itemCount !== undefined
-            ? ` count=${entry.itemCount}`
-            : "";
-        return `- ${formatSessionUri(entry.key)} (${entry.kind}, ${entry.sizeBytes} bytes${shape})`;
-      }),
-    );
+export function buildSessionStorageIndexMessage(
+  entries: SessionDataEntryMeta[],
+): string | undefined {
+  if (entries.length === 0) {
+    return undefined;
   }
-
+  const lines = [
+    "[Session workspace — currently stored entries]",
+    ...entries.slice(0, 30).map((entry) => {
+      const shape = entry.topLevelKeys?.length
+        ? ` keys=[${entry.topLevelKeys.slice(0, 8).join(", ")}${entry.topLevelKeys.length > 8 ? ", …" : ""}]`
+        : entry.itemCount !== undefined
+          ? ` count=${entry.itemCount}`
+          : "";
+      return `- ${formatSessionUri(entry.key)} (${entry.kind}, ${entry.sizeBytes} bytes${shape})`;
+    }),
+  ];
   return lines.join("\n");
 }
 

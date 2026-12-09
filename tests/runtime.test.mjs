@@ -4449,6 +4449,8 @@ test("adds Bedrock prompt cachePoints on system, tools, and stable history and f
   await generateBedrockContent(client, {
     model: "us.anthropic.claude-sonnet-4-6",
     systemPrompt: "System instructions.",
+    sessionWorkspaceIndex:
+      "[Session workspace — currently stored entries]\n- session://subagent:docParser:1 (object, 900 bytes)",
     messages: [
       { role: "user", content: "Turn 1" },
       { role: "assistant", provider: "bedrock", content: [{ type: "text", text: "Ack" }] },
@@ -4473,9 +4475,15 @@ test("adds Bedrock prompt cachePoints on system, tools, and stable history and f
   assert.deepEqual(requests[0].toolConfig.tools.at(-1), {
     cachePoint: { type: "default" },
   });
-  assert.deepEqual(requests[0].messages[0].content.at(-1), {
+  // CachePoint is placed on the latest user/tool turn BEFORE the ephemeral
+  // sessionWorkspaceIndex block so the cached prefix stays immutable across turns.
+  assert.deepEqual(requests[0].messages[2].content.at(-2), {
     cachePoint: { type: "default" },
   });
+  assert.match(
+    requests[0].messages[2].content.at(-1).text,
+    /session:\/\/subagent:docParser:1/,
+  );
 
   await generateBedrockContent(client, {
     model: "us.anthropic.claude-sonnet-4-6",

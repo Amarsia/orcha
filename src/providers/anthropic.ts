@@ -82,14 +82,36 @@ async function generateAnthropic(
       : request.systemPrompt;
   const cacheModelKey = `${provider.baseUrl ?? "default"}|${request.model}`;
   const useAutoCache = !unsupportedAnthropicAutoCacheKeys.has(cacheModelKey);
+  const anthropicMessages = await toAnthropicMessages(
+    request.messages,
+    request.parsedFileContext,
+  );
+  if (request.sessionWorkspaceIndex) {
+    const last = anthropicMessages[anthropicMessages.length - 1];
+    if (last && last.role === "user") {
+      if (Array.isArray(last.content)) {
+        last.content = [
+          ...last.content,
+          { type: "text", text: request.sessionWorkspaceIndex },
+        ];
+      } else if (typeof last.content === "string") {
+        last.content = [
+          { type: "text", text: last.content },
+          { type: "text", text: request.sessionWorkspaceIndex },
+        ];
+      }
+    } else {
+      anthropicMessages.push({
+        role: "user",
+        content: [{ type: "text", text: request.sessionWorkspaceIndex }],
+      });
+    }
+  }
   const requestBody: Record<string, unknown> = {
     model: request.model,
     max_tokens: reasoning.maxTokens,
     system: systemPrompt,
-    messages: await toAnthropicMessages(
-      request.messages,
-      request.parsedFileContext,
-    ),
+    messages: anthropicMessages,
     ...(useAutoCache ? { cache_control: { type: "ephemeral" } } : {}),
     ...(request.publishOutput ? { stream: true } : {}),
   };

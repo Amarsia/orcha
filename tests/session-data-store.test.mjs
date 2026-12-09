@@ -19,7 +19,9 @@ import {
 import {
   SESSION_DATA_INLINE_STORE_BYTES,
   SESSION_DATA_OFFLOAD_BYTES,
+  SESSION_DATA_SUBAGENT_INLINE_STORE_BYTES,
   applyTieredPayloadStorage,
+  executeSessionStorageTool,
 } from "../dist/runtime/session-data-protocol.js";
 
 const sqliteAvailable = await import("better-sqlite3").then(
@@ -1696,6 +1698,188 @@ test("leaf delegated subagents stay tool-less, parallel subagents isolate storag
     await client.close();
   } finally {
     delete globalThis.__orchaStrictValidatorCapture;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("keeps orchestrator systemPrompt static across turns, emits sessionWorkspaceIndex, auto-refs sub-2KB subagents, and hydrates object session_write", async () => {
+  // 1. Subagent outputs between 256B and 2KB get _sessionRef automatically while staying inline
+  const store = new MemorySessionDataStore();
+  const handle = createSessionDataHandle(store, "ses_subagent_small_ref");
+  const subagentPayload = {
+    documentType: "profit_loss",
+    taxYear: 2023,
+    fields: {
+      total_revenue: 2150000,
+      gross_profit: 2150000,
+      officer_compensation: 405000,
+      salaries_wages_staff: 718000,
+      employee_benefits: 52000,
+      payroll_taxes_employer: 70000,
+      rent_expense: 96000,
+      software_subscriptions: 38000,
+      professional_fees: 52000,
+      advertising_marketing: 28000,
+    },
+  };
+  const payloadBytes = Buffer.byteLength(JSON.stringify(subagentPayload), "utf8");
+  assert.ok(payloadBytes >= SESSION_DATA_SUBAGENT_INLINE_STORE_BYTES);
+  assert.ok(payloadBytes < SESSION_DATA_INLINE_STORE_BYTES);
+
+  const tiered = await applyTieredPayloadStorage(
+    "subagent:documentParser:1",
+    subagentPayload,
+    handle,
+    { minStoreBytes: SESSION_DATA_SUBAGENT_INLINE_STORE_BYTES },
+  );
+  assert.equal(tiered.stored, true);
+  assert.equal(tiered.offloaded, false);
+  assert.equal(tiered.llmPayload._sessionRef, "session://subagent:documentParser:1");
+  assert.equal(tiered.llmPayload.fields.total_revenue, 2150000);
+
+  // 2. session_write accepts a structured object containing { ref } and hydrates it
+  const writeResult = await executeSessionStorageTool(
+    "session_write",
+    {
+      key: "parsed_documents",
+      content: {
+        profit_loss: { ref: "session://subagent:documentParser:1" },
+      },
+    },
+    handle,
+  );
+  assert.equal(writeResult.isError, undefined);
+  assert.equal(writeResult.output.saved, true);
+  const combined = await handle.get("parsed_documents");
+  assert.equal(combined.profit_loss.fields.total_revenue, 2150000);
+
+  // 3. Multi-turn orchestrator keeps systemPrompt byte-identical while updating sessionWorkspaceIndex
+  const root = await mkdtemp(resolve(tmpdir(), "orcha-static-sysprompt-"));
+  try {
+    const orchestratorSystemPrompts = [];
+    const orchestratorWorkspaceIndices = [];
+    let parentTurn = 0;
+
+    const client = createOrcha(
+      () => ({
+        agents: {
+          orchestrator: {
+            key: "orchestrator",
+            name: "Orchestrator",
+            provider: "openai",
+            model: "gpt-4.1",
+            systemPrompt: "Coordinate documentParser and summarize.",
+            outputType: "text",
+            actions: {},
+            subagents: {
+              documentParser: {
+                key: "documentParser",
+                name: "Document Parser",
+                provider: "openai",
+                model: "gpt-4.1",
+                systemPrompt: "Parse document to JSON.",
+                outputType: "json",
+                outputSchema: {
+                  type: "object",
+                  properties: {
+                    documentType: { type: "string" },
+                    taxYear: { type: "number" },
+                    fields: { type: "object" },
+                  },
+                  required: ["documentType", "taxYear", "fields"],
+                },
+                actions: {},
+              },
+            },
+          },
+        },
+      }),
+      async (_providerName, _providerConfig, request) => {
+        const usage = {
+          inputTokens: 10,
+          outputTokens: 10,
+          reasoningTokens: null,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+        };
+        if (request.systemPrompt.includes("Parse document to JSON.")) {
+          return {
+            responseId: "child_1",
+            stopReason: "end_turn",
+            content: [{ type: "text", text: JSON.stringify(subagentPayload) }],
+            toolCalls: [],
+            output: subagentPayload,
+            usage,
+          };
+        }
+
+        parentTurn += 1;
+        orchestratorSystemPrompts.push(request.systemPrompt);
+        orchestratorWorkspaceIndices.push(request.sessionWorkspaceIndex);
+
+        if (parentTurn === 1) {
+          return {
+            responseId: "parent_1",
+            stopReason: "tool_use",
+            content: [
+              {
+                type: "tool_call",
+                callId: "call_parse_1",
+                name: "run_agent",
+                arguments: {
+                  agent: "documentParser",
+                  content: [{ type: "text", text: "Parse P&L." }],
+                },
+              },
+            ],
+            toolCalls: [
+              {
+                callId: "call_parse_1",
+                name: "run_agent",
+                arguments: {
+                  agent: "documentParser",
+                  content: [{ type: "text", text: "Parse P&L." }],
+                },
+              },
+            ],
+            usage,
+          };
+        }
+
+        return {
+          responseId: "parent_2",
+          stopReason: "end_turn",
+          content: [{ type: "text", text: "All parsed." }],
+          toolCalls: [],
+          output: "All parsed.",
+          usage,
+        };
+      },
+      nodeRuntimePlatform,
+    );
+
+    client.init({
+      root,
+      providers: { openai: "test-key" },
+    });
+
+    const run = await client.orchestrator.run("Start.").result;
+    assert.equal(run.status, "completed");
+    assert.equal(orchestratorSystemPrompts.length, 2);
+    assert.equal(
+      orchestratorSystemPrompts[0],
+      orchestratorSystemPrompts[1],
+      "Orchestrator systemPrompt must stay byte-identical across turns to preserve prompt caching",
+    );
+    assert.equal(orchestratorWorkspaceIndices[0], undefined);
+    assert.match(
+      orchestratorWorkspaceIndices[1] ?? "",
+      /session:\/\/subagent:documentParser:1/,
+      "Second turn must carry explicit sessionWorkspaceIndex listing the sub-2KB subagent output",
+    );
+
+    await client.close();
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

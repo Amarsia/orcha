@@ -227,9 +227,13 @@ async function buildConverseInput(
     signal,
     request.parsedFileContext,
   );
-  const messages = useCachePoints
+  const cachedMessages = useCachePoints
     ? withBedrockMessageCachePoints(baseMessages)
     : baseMessages;
+  const messages = appendBedrockWorkspaceIndex(
+    cachedMessages,
+    request.sessionWorkspaceIndex,
+  );
 
   const input: ConverseStreamCommandInput = {
     modelId: request.model,
@@ -300,14 +304,40 @@ function withBedrockMessageCachePoints(messages: Message[]): Message[] {
 }
 
 function findLastStableUserMessageIndex(messages: Message[]): number {
-  const startIndex =
-    messages.length >= 5 ? messages.length - 1 : messages.length - 2;
-  for (let index = startIndex; index >= 0; index -= 1) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
     if (messages[index]?.role === "user" && messages[index]?.content?.length) {
       return index;
     }
   }
   return -1;
+}
+
+function appendBedrockWorkspaceIndex(
+  messages: Message[],
+  workspaceIndex?: string,
+): Message[] {
+  if (!workspaceIndex) {
+    return messages;
+  }
+  const lastIndex = messages.length - 1;
+  const last = lastIndex >= 0 ? messages[lastIndex] : undefined;
+  if (last && last.role === "user" && last.content?.length) {
+    return messages.map((message, index) =>
+      index === lastIndex
+        ? {
+            ...message,
+            content: [...(message.content ?? []), { text: workspaceIndex }],
+          }
+        : message,
+    );
+  }
+  return [
+    ...messages,
+    {
+      role: "user",
+      content: [{ text: workspaceIndex }],
+    },
+  ];
 }
 
 function supportsBedrockPromptCaching(model: string): boolean {
