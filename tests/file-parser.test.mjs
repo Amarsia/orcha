@@ -587,3 +587,44 @@ test(
     }
   },
 );
+
+test("nodeRuntimePlatform.resolveParsedFilesDirectory never escapes .orcha into repo root", async () => {
+  const { nodeRuntimePlatform } = await import("../dist/runtime/platform-node.js");
+  const root = "/tmp/example-project";
+
+  // Default (.orcha/sessions) -> .orcha/parsed
+  assert.equal(
+    nodeRuntimePlatform.resolveParsedFilesDirectory({
+      configuration: { providers: {} },
+      projectRoot: root,
+    }),
+    join(root, ".orcha", "parsed"),
+  );
+
+  // Explicit .orcha -> .orcha/parsed (NOT /tmp/example-project/parsed)
+  assert.equal(
+    nodeRuntimePlatform.resolveParsedFilesDirectory({
+      configuration: { providers: {}, storage: { directory: ".orcha" } },
+      projectRoot: root,
+    }),
+    join(root, ".orcha", "parsed"),
+  );
+
+  // Custom directory -> <dir>/parsed
+  assert.equal(
+    nodeRuntimePlatform.resolveParsedFilesDirectory({
+      configuration: { providers: {}, storage: { directory: ".custom-store" } },
+      projectRoot: root,
+    }),
+    join(root, ".custom-store", "parsed"),
+  );
+
+  // SQLite -> undefined (stored in SQLite DB)
+  assert.equal(
+    nodeRuntimePlatform.resolveParsedFilesDirectory({
+      configuration: { providers: {}, storage: { strategy: "sqlite" } },
+      projectRoot: root,
+    }),
+    undefined,
+  );
+});
