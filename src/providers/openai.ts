@@ -1,5 +1,5 @@
 import { createProviderHttpError, OrchaError } from "../errors.js";
-import { readLocalFileContent } from "../file-content.js";
+import { prepareLocalFileForProvider } from "../file-parser.js";
 import { resolveProviderStructuredOutput } from "../runtime/structured-output.js";
 import type {
   MessageContent,
@@ -9,6 +9,7 @@ import type {
 import { readServerSentEvents } from "./sse.js";
 import { createProviderTimeout } from "./timeout.js";
 import type {
+  ParsedFileStorageContext,
   ProviderAdapter,
   ProviderAssistantBlock,
   ProviderMessage,
@@ -80,7 +81,7 @@ async function generateOpenAI(
   const body: Record<string, unknown> = {
     model: request.model,
     instructions: request.systemPrompt,
-    input: await toOpenAIInput(request.messages),
+    input: await toOpenAIInput(request.messages, request.parsedFileContext),
     ...(request.maxTokens
       ? { max_output_tokens: request.maxTokens }
       : {}),
@@ -162,6 +163,7 @@ async function generateOpenAI(
 
 async function toOpenAIInput(
   messages: ProviderMessage[],
+  parsedFileContext?: ParsedFileStorageContext,
 ): Promise<unknown[]> {
   const chunks = await Promise.all(
     messages.map(async (message): Promise<unknown[]> => {
@@ -177,9 +179,13 @@ async function toOpenAIInput(
           content:
             typeof message.content === "string"
               ? message.content
-              : await Promise.all(
-                  message.content.map(toOpenAIUserContent),
-                ),
+              : (
+                  await Promise.all(
+                    message.content.map((item) =>
+                      toOpenAIUserContent(item, parsedFileContext),
+                    ),
+                  )
+                ).flat(),
         });
       } else if (message.role === "tool") {
         for (const result of message.results) {
@@ -191,9 +197,13 @@ async function toOpenAIInput(
           if (result.contents && result.contents.length > 0) {
             converted.push({
               role: "user",
-              content: await Promise.all(
-                result.contents.map(toOpenAIUserContent),
-              ),
+              content: (
+                await Promise.all(
+                  result.contents.map((item) =>
+                    toOpenAIUserContent(item, parsedFileContext),
+                  ),
+                )
+              ).flat(),
             });
           }
         }
@@ -243,37 +253,66 @@ async function toOpenAIInput(
 
 async function toOpenAIUserContent(
   content: MessageContent,
-): Promise<unknown> {
+  parsedFileContext?: ParsedFileStorageContext,
+): Promise<unknown[]> {
   if (content.type === "text") {
-    return { type: "input_text", text: content.text };
+    return [{ type: "input_text", text: content.text }];
   }
   if (content.type === "file") {
-    const file = await readLocalFileContent(content);
-    if (content.mimeType.startsWith("image/")) {
-      return {
-        type: "input_image",
-        image_url: file.dataUri,
-        detail: "auto",
-      };
+    const prepared = await prepareLocalFileForProvider(
+      content,
+      "openai",
+      parsedFileContext,
+    );
+    if (prepared.mode === "parsed_text") {
+      const blocks: unknown[] = [
+        {
+          type: "input_text",
+          text: prepared.document.formattedText,
+        },
+      ];
+      for (const img of prepared.document.images) {
+        blocks.push({
+          type: "input_image",
+          image_url: img.dataUri,
+          detail: "auto",
+        });
+      }
+      return blocks;
     }
-    return {
-      type: "input_file",
-      file_data: file.dataUri,
-      filename: file.fileName,
-    };
+    if (prepared.kind === "image") {
+      return [
+        {
+          type: "input_image",
+          image_url: prepared.dataUri,
+          detail: "auto",
+        },
+      ];
+    }
+    return [
+      {
+        type: "input_file",
+        file_data: prepared.dataUri,
+        filename: prepared.fileName,
+      },
+    ];
   }
   if (content.type === "image") {
-    return {
-      type: "input_image",
-      image_url: content.fileUri,
-      detail: "auto",
-    };
+    return [
+      {
+        type: "input_image",
+        image_url: content.fileUri,
+        detail: "auto",
+      },
+    ];
   }
   if (content.type === "url") {
-    return {
-      type: "input_file",
-      file_url: content.fileUri,
-    };
+    return [
+      {
+        type: "input_file",
+        file_url: content.fileUri,
+      },
+    ];
   }
   throw new OrchaError(
     "unsupported_content_type",

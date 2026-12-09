@@ -1,4 +1,5 @@
 import { createProviderHttpError, OrchaError } from "../errors.js";
+import { prepareLocalFileForProvider } from "../file-parser.js";
 import { resolveProviderStructuredOutput } from "../runtime/structured-output.js";
 import type {
   MessageContent,
@@ -8,6 +9,7 @@ import type {
 import { readServerSentEvents } from "./sse.js";
 import { createProviderTimeout } from "./timeout.js";
 import type {
+  ParsedFileStorageContext,
   ProviderAdapter,
   ProviderAssistantBlock,
   ProviderMessage,
@@ -95,7 +97,10 @@ async function generateDeepSeek(
         role: "system",
         content: systemPrompt(request),
       },
-      ...toDeepSeekMessages(request.messages),
+      ...(await toDeepSeekMessages(
+        request.messages,
+        request.parsedFileContext,
+      )),
     ],
     stream: true,
     stream_options: {
@@ -168,7 +173,10 @@ function systemPrompt(request: ProviderRequest): string {
   return `${request.systemPrompt}\n\nReturn only valid JSON matching this JSON Schema:\n${JSON.stringify(request.outputSchema ?? {})}`;
 }
 
-function toDeepSeekMessages(messages: ProviderMessage[]): unknown[] {
+async function toDeepSeekMessages(
+  messages: ProviderMessage[],
+  parsedFileContext?: ParsedFileStorageContext,
+): Promise<unknown[]> {
   const output: unknown[] = [];
 
   for (const message of messages) {
@@ -185,13 +193,16 @@ function toDeepSeekMessages(messages: ProviderMessage[]): unknown[] {
         content:
           typeof message.content === "string"
             ? message.content
-            : textOnlyContent(message.content),
+            : await textOnlyContent(message.content, parsedFileContext),
       });
     } else if (message.role === "tool") {
       for (const result of message.results) {
         let text = JSON.stringify(result.output ?? null);
         if (result.contents && result.contents.length > 0) {
-          const extraText = textOnlyContent(result.contents);
+          const extraText = await textOnlyContent(
+            result.contents,
+            parsedFileContext,
+          );
           if (extraText) {
             text = `${text}\n${extraText}`;
           }
@@ -243,18 +254,37 @@ function toDeepSeekMessages(messages: ProviderMessage[]): unknown[] {
   return output;
 }
 
-function textOnlyContent(content: MessageContent[]): string {
+async function textOnlyContent(
+  content: MessageContent[],
+  parsedFileContext?: ParsedFileStorageContext,
+): Promise<string> {
   const text: string[] = [];
   for (const block of content) {
-    if (block.type !== "text") {
-      throw new OrchaError(
-        "unsupported_content_type",
-        `DeepSeek does not support multimodal content (received "${block.type}"). DeepSeek is text-only and cannot accept images, PDFs, or other file attachments.`,
-      );
+    if (block.type === "text") {
+      text.push(block.text);
+      continue;
     }
-    text.push(block.text);
+    if (block.type === "file") {
+      const prepared = await prepareLocalFileForProvider(
+        block,
+        "deepseek",
+        parsedFileContext,
+      );
+      if (prepared.mode === "parsed_text") {
+        const suffix =
+          prepared.document.images.length > 0
+            ? `\n\n[Note: ${prepared.document.images.length} embedded image${prepared.document.images.length === 1 ? "" : "s"} in this file were omitted because DeepSeek is text-only.]`
+            : "";
+        text.push(`${prepared.document.formattedText}${suffix}`);
+        continue;
+      }
+    }
+    throw new OrchaError(
+      "unsupported_content_type",
+      `DeepSeek does not support multimodal content (received "${block.type}"). DeepSeek is text-only and cannot accept images, PDFs, or other binary attachments.`,
+    );
   }
-  return text.join("");
+  return text.join("\n\n");
 }
 
 async function collectDeepSeekStream(

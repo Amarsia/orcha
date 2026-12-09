@@ -1,5 +1,5 @@
 import { OrchaError } from "../errors.js";
-import { readLocalFileContent } from "../file-content.js";
+import { prepareLocalFileForProvider } from "../file-parser.js";
 import { resolveProviderStructuredOutput } from "../runtime/structured-output.js";
 import { createProviderTimeout } from "./timeout.js";
 import type {
@@ -8,6 +8,7 @@ import type {
   Usage,
 } from "../types.js";
 import type {
+  ParsedFileStorageContext,
   ProviderAssistantBlock,
   ProviderMessage,
   ProviderRequest,
@@ -269,7 +270,12 @@ export async function generateGoogleContent(
   try {
     stream = await client.models.generateContentStream({
       model: request.model,
-      contents: await toGoogleContents(request.messages, provider, timeout.signal),
+      contents: await toGoogleContents(
+        request.messages,
+        provider,
+        timeout.signal,
+        request.parsedFileContext,
+      ),
       config,
     });
     timeout.reset("stream");
@@ -459,6 +465,7 @@ async function toGoogleContents(
   messages: ProviderMessage[],
   provider: "googlegenai" | "vertexai",
   signal?: AbortSignal,
+  parsedFileContext?: ParsedFileStorageContext,
 ): Promise<GoogleContent[]> {
   const contents: GoogleContent[] = [];
   const previousCalls = new Map<
@@ -481,9 +488,18 @@ async function toGoogleContents(
         parts:
           typeof message.content === "string"
             ? [{ text: message.content }]
-            : await Promise.all(
-                message.content.map((block) => toGoogleUserPart(block, signal)),
-              ),
+            : (
+                await Promise.all(
+                  message.content.map((block) =>
+                    toGoogleUserParts(
+                      block,
+                      provider,
+                      signal,
+                      parsedFileContext,
+                    ),
+                  ),
+                )
+              ).flat(),
       };
       googleUserMessageCache.set(message, converted);
       contents.push(converted);
@@ -532,9 +548,13 @@ async function toGoogleContents(
       });
       if (result.contents && result.contents.length > 0) {
         parts.push(
-          ...(await Promise.all(
-            result.contents.map((block) => toGoogleUserPart(block, signal)),
-          )),
+          ...(
+            await Promise.all(
+              result.contents.map((block) =>
+                toGoogleUserParts(block, provider, signal, parsedFileContext),
+              ),
+            )
+          ).flat(),
         );
       }
     }
@@ -546,21 +566,41 @@ async function toGoogleContents(
   return contents;
 }
 
-async function toGoogleUserPart(
+async function toGoogleUserParts(
   content: MessageContent,
+  provider: "googlegenai" | "vertexai",
   signal?: AbortSignal,
-): Promise<GooglePart> {
+  parsedFileContext?: ParsedFileStorageContext,
+): Promise<GooglePart[]> {
   if (content.type === "text") {
-    return { text: content.text };
+    return [{ text: content.text }];
   }
   if (content.type === "file") {
-    const file = await readLocalFileContent(content);
-    return {
-      inlineData: {
-        mimeType: content.mimeType,
-        data: file.base64,
+    const prepared = await prepareLocalFileForProvider(
+      content,
+      provider,
+      parsedFileContext,
+    );
+    if (prepared.mode === "parsed_text") {
+      const parts: GooglePart[] = [{ text: prepared.document.formattedText }];
+      for (const img of prepared.document.images) {
+        parts.push({
+          inlineData: {
+            mimeType: img.mimeType,
+            data: img.base64,
+          },
+        });
+      }
+      return parts;
+    }
+    return [
+      {
+        inlineData: {
+          mimeType: prepared.mimeType,
+          data: prepared.base64,
+        },
       },
-    };
+    ];
   }
   if (
     content.type === "url" &&
@@ -574,12 +614,14 @@ async function toGoogleUserPart(
         `Could not load Google Gemini file URL: HTTP ${response.status}.`,
       );
     }
-    return {
-      inlineData: {
-        mimeType: content.mimeType,
-        data: Buffer.from(await response.arrayBuffer()).toString("base64"),
+    return [
+      {
+        inlineData: {
+          mimeType: content.mimeType,
+          data: Buffer.from(await response.arrayBuffer()).toString("base64"),
+        },
       },
-    };
+    ];
   }
   if (!isGoogleFileUri(content.fileUri)) {
     throw new OrchaError(
@@ -589,19 +631,23 @@ async function toGoogleUserPart(
   }
   if (content.fileUri.startsWith("data:")) {
     const parsed = parseDataUri(content.fileUri);
-    return {
-      inlineData: {
-        mimeType: parsed.mimeType || content.mimeType,
-        data: parsed.data,
+    return [
+      {
+        inlineData: {
+          mimeType: parsed.mimeType || content.mimeType,
+          data: parsed.data,
+        },
       },
-    };
+    ];
   }
-  return {
-    fileData: {
-      mimeType: content.mimeType,
-      fileUri: content.fileUri,
+  return [
+    {
+      fileData: {
+        mimeType: content.mimeType,
+        fileUri: content.fileUri,
+      },
     },
-  };
+  ];
 }
 
 function toGoogleAssistantPart(

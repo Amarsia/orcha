@@ -443,6 +443,13 @@ export interface FilePathContentInput {
   mimeType?: string;
 }
 
+export interface InlineFileContentInput {
+  type?: "file";
+  data: Uint8Array | ArrayBuffer | string;
+  fileName: string;
+  mimeType?: string;
+}
+
 export interface UrlContentInput {
   type?: "url";
   url: string;
@@ -453,6 +460,7 @@ export type MessageContentInput =
   | MessageContent
   | JsonContent
   | FilePathContentInput
+  | InlineFileContentInput
   | UrlContentInput;
 
 export type AgentContentInput =

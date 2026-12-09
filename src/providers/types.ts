@@ -4,6 +4,14 @@ import type {
   ProviderName,
   Usage,
 } from "../types.js";
+import type { SessionDataStore } from "../storage/session-data-store.js";
+
+export interface ParsedFileStorageContext {
+  sessionId?: string;
+  dataStore?: SessionDataStore;
+  /** When set (Node JSONL), persist under `<parsedDir>/<sessionId>/`. */
+  parsedDir?: string;
+}
 
 export interface ProviderTextBlock {
   type: "text";
@@ -79,6 +87,7 @@ export interface ProviderRequest {
     agentExternalId: string;
     sessionId: string;
   };
+  parsedFileContext?: ParsedFileStorageContext;
 }
 
 export type ProviderStopReason =

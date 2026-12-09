@@ -16,7 +16,7 @@ import type {
 import { createHash } from "node:crypto";
 import { basename, extname } from "node:path";
 import { OrchaError } from "../errors.js";
-import { readLocalFileContent } from "../file-content.js";
+import { prepareLocalFileForProvider } from "../file-parser.js";
 import { resolveProviderStructuredOutput } from "../runtime/structured-output.js";
 import type {
   BedrockProviderConfiguration,
@@ -26,6 +26,7 @@ import type {
 import { ClientPool } from "./client-pool.js";
 import { createProviderTimeout } from "./timeout.js";
 import type {
+  ParsedFileStorageContext,
   ProviderAdapter,
   ProviderAssistantBlock,
   ProviderMessage,
@@ -221,7 +222,11 @@ async function buildConverseInput(
     system.push({ cachePoint: { type: "default" } });
   }
 
-  const baseMessages = await toBedrockMessages(request.messages, signal);
+  const baseMessages = await toBedrockMessages(
+    request.messages,
+    signal,
+    request.parsedFileContext,
+  );
   const messages = useCachePoints
     ? withBedrockMessageCachePoints(baseMessages)
     : baseMessages;
@@ -361,6 +366,7 @@ function systemPrompt(request: ProviderRequest): string {
 async function toBedrockMessages(
   messages: ProviderMessage[],
   signal?: AbortSignal,
+  parsedFileContext?: ParsedFileStorageContext,
 ): Promise<Message[]> {
   return Promise.all(
     messages.map(async (message): Promise<Message> => {
@@ -376,11 +382,13 @@ async function toBedrockMessages(
           content:
             typeof message.content === "string"
               ? [{ text: message.content }]
-              : await Promise.all(
-                  message.content.map((block) =>
-                    toBedrockUserBlock(block, signal),
-                  ),
-                ),
+              : (
+                  await Promise.all(
+                    message.content.map((block) =>
+                      toBedrockUserBlocks(block, signal, parsedFileContext),
+                    ),
+                  )
+                ).flat(),
         };
       } else if (message.role === "tool") {
         converted = {
@@ -388,11 +396,13 @@ async function toBedrockMessages(
           content: await Promise.all(
             message.results.map(async (result) => {
               const extraBlocks = result.contents?.length
-                ? ((await Promise.all(
-                    result.contents.map((block) =>
-                      toBedrockUserBlock(block, signal),
-                    ),
-                  )) as ToolResultContentBlock[])
+                ? ((
+                    await Promise.all(
+                      result.contents.map((block) =>
+                        toBedrockUserBlocks(block, signal, parsedFileContext),
+                      ),
+                    )
+                  ).flat() as ToolResultContentBlock[])
                 : [];
               return {
                 toolResult: {
@@ -422,20 +432,38 @@ async function toBedrockMessages(
   );
 }
 
-async function toBedrockUserBlock(
+async function toBedrockUserBlocks(
   block: MessageContent,
   signal?: AbortSignal,
-): Promise<ContentBlock> {
+  parsedFileContext?: ParsedFileStorageContext,
+): Promise<ContentBlock[]> {
   if (block.type === "text") {
-    return { text: block.text };
+    return [{ text: block.text }];
   }
   if (block.type === "file") {
-    const file = await readLocalFileContent(block);
-    return toBedrockBinaryBlock(
-      file.bytes,
-      block.mimeType,
-      file.fileName,
+    const prepared = await prepareLocalFileForProvider(
+      block,
+      "bedrock",
+      parsedFileContext,
     );
+    if (prepared.mode === "parsed_text") {
+      const blocks: ContentBlock[] = [
+        { text: prepared.document.formattedText },
+      ];
+      for (const img of prepared.document.images) {
+        blocks.push(
+          toBedrockBinaryBlock(img.bytes, img.mimeType, img.id),
+        );
+      }
+      return blocks;
+    }
+    return [
+      toBedrockBinaryBlock(
+        prepared.bytes,
+        prepared.mimeType,
+        prepared.fileName,
+      ),
+    ];
   }
   if (
     block.type === "image" ||
@@ -447,11 +475,13 @@ async function toBedrockUserBlock(
         `Could not load Bedrock file input: HTTP ${response.status}.`,
       );
     }
-    return toBedrockBinaryBlock(
-      new Uint8Array(await response.arrayBuffer()),
-      block.mimeType,
-      fileNameFromUri(block.fileUri),
-    );
+    return [
+      toBedrockBinaryBlock(
+        new Uint8Array(await response.arrayBuffer()),
+        block.mimeType,
+        fileNameFromUri(block.fileUri),
+      ),
+    ];
   }
   throw new OrchaError(
     "unsupported_content_type",

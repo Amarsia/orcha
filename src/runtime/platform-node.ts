@@ -68,6 +68,17 @@ export const nodeRuntimePlatform: RuntimePlatform = {
       agentName,
     });
   },
+  resolveParsedFilesDirectory({ configuration, projectRoot }) {
+    // SQLite keeps parsed files inside the SQLite session_data table so the DB stays self-contained.
+    if (configuration.storage?.strategy === "sqlite") {
+      return undefined;
+    }
+    const sessionsDir = resolve(
+      projectRoot,
+      configuration.storage?.directory ?? ".orcha/sessions",
+    );
+    return resolve(sessionsDir, "..", "parsed");
+  },
   syncProject({ configuration, bundle, projectRoot }) {
     if (!configuration.amarsia?.key) {
       return;

@@ -19,6 +19,10 @@ export interface RuntimePlatform {
     projectRoot: string;
     manifest: CompiledAgentManifest;
   }): SessionDataStore;
+  resolveParsedFilesDirectory?(options: {
+    configuration: OrchaInitConfiguration;
+    projectRoot: string;
+  }): string | undefined;
   syncProject?(options: {
     configuration: OrchaInitConfiguration;
     bundle: CompiledBundle;

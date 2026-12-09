@@ -4,11 +4,12 @@ import type {
   Usage,
 } from "../types.js";
 import { createProviderHttpError, OrchaError } from "../errors.js";
-import { readLocalFileContent } from "../file-content.js";
+import { prepareLocalFileForProvider } from "../file-parser.js";
 import { resolveProviderStructuredOutput } from "../runtime/structured-output.js";
 import { readServerSentEvents } from "./sse.js";
 import { createProviderTimeout } from "./timeout.js";
 import type {
+  ParsedFileStorageContext,
   ProviderAdapter,
   ProviderAssistantBlock,
   ProviderMessage,
@@ -85,7 +86,10 @@ async function generateAnthropic(
     model: request.model,
     max_tokens: reasoning.maxTokens,
     system: systemPrompt,
-    messages: await toAnthropicMessages(request.messages),
+    messages: await toAnthropicMessages(
+      request.messages,
+      request.parsedFileContext,
+    ),
     ...(useAutoCache ? { cache_control: { type: "ephemeral" } } : {}),
     ...(request.publishOutput ? { stream: true } : {}),
   };
@@ -441,6 +445,7 @@ function numberOrUndefined(value: unknown): number | undefined {
 
 async function toAnthropicMessages(
   messages: ProviderMessage[],
+  parsedFileContext?: ParsedFileStorageContext,
 ): Promise<
   Array<{ role: "user" | "assistant"; content: string | unknown[] }>
 > {
@@ -492,7 +497,13 @@ async function toAnthropicMessages(
             message.results.map(async (result) => {
               const serializedOutput = JSON.stringify(result.output ?? null);
               const extraBlocks = result.contents?.length
-                ? await Promise.all(result.contents.map(toAnthropicUserBlock))
+                ? (
+                    await Promise.all(
+                      result.contents.map((item) =>
+                        toAnthropicUserBlocks(item, parsedFileContext),
+                      ),
+                    )
+                  ).flat()
                 : [];
               return {
                 type: "tool_result",
@@ -511,7 +522,13 @@ async function toAnthropicMessages(
       } else {
         converted = {
           role: "user",
-          content: await Promise.all(message.content.map(toAnthropicUserBlock)),
+          content: (
+            await Promise.all(
+              message.content.map((item) =>
+                toAnthropicUserBlocks(item, parsedFileContext),
+              ),
+            )
+          ).flat(),
         };
       }
 
@@ -521,7 +538,10 @@ async function toAnthropicMessages(
   );
 }
 
-async function toAnthropicUserBlock(block: MessageContent): Promise<unknown> {
+async function toAnthropicUserBlocks(
+  block: MessageContent,
+  parsedFileContext?: ParsedFileStorageContext,
+): Promise<unknown[]> {
   if (!isRecord(block) || typeof block.type !== "string") {
     throw new OrchaError(
       "invalid_input",
@@ -529,55 +549,86 @@ async function toAnthropicUserBlock(block: MessageContent): Promise<unknown> {
     );
   }
   if (block.type === "text") {
-    return block;
+    return [block];
   }
   if (block.type === "file") {
-    const file = await readLocalFileContent(block);
-    if (block.mimeType.startsWith("image/")) {
-      return {
-        type: "image",
-        source: {
-          type: "base64",
-          media_type: block.mimeType,
-          data: file.base64,
+    const prepared = await prepareLocalFileForProvider(
+      block,
+      "anthropic",
+      parsedFileContext,
+    );
+    if (prepared.mode === "parsed_text") {
+      const blocks: unknown[] = [
+        {
+          type: "text",
+          text: prepared.document.formattedText,
         },
-      };
+      ];
+      for (const img of prepared.document.images) {
+        blocks.push({
+          type: "image",
+          source: {
+            type: "base64",
+            media_type: img.mimeType,
+            data: img.base64,
+          },
+        });
+      }
+      return blocks;
     }
-    if (block.mimeType === "application/pdf") {
-      return {
-        type: "document",
-        source: {
-          type: "base64",
-          media_type: block.mimeType,
-          data: file.base64,
+    if (prepared.kind === "image") {
+      return [
+        {
+          type: "image",
+          source: {
+            type: "base64",
+            media_type: prepared.mimeType,
+            data: prepared.base64,
+          },
         },
-      };
+      ];
+    }
+    if (prepared.kind === "pdf") {
+      return [
+        {
+          type: "document",
+          source: {
+            type: "base64",
+            media_type: prepared.mimeType,
+            data: prepared.base64,
+          },
+        },
+      ];
     }
   }
   if (
     block.type === "image" &&
     typeof block.fileUri === "string"
   ) {
-    return {
-      type: "image",
-      source: {
-        type: "url",
-        url: block.fileUri,
+    return [
+      {
+        type: "image",
+        source: {
+          type: "url",
+          url: block.fileUri,
+        },
       },
-    };
+    ];
   }
   if (
     block.type === "url" &&
     typeof block.fileUri === "string" &&
     block.mimeType === "application/pdf"
   ) {
-    return {
-      type: "document",
-      source: {
-        type: "url",
-        url: block.fileUri,
+    return [
+      {
+        type: "document",
+        source: {
+          type: "url",
+          url: block.fileUri,
+        },
       },
-    };
+    ];
   }
   throw new OrchaError(
     "unsupported_content_type",
