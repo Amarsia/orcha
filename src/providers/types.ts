@@ -87,6 +87,8 @@ export interface ProviderRequest {
     agentExternalId: string;
     sessionId: string;
   };
+  /** Optional ephemeral session workspace inventory placed after the cached prompt prefix. */
+  sessionWorkspaceIndex?: string;
   parsedFileContext?: ParsedFileStorageContext;
 }
 

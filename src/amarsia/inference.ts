@@ -104,15 +104,22 @@ async function generateThroughAmarsia(
 
   const gatewayProvider =
     provider === "vertexai" ? "googlegenai" : provider;
+  const responsesInput = await toResponsesInput(
+    provider,
+    request.messages,
+    request.parsedFileContext,
+  );
+  if (request.sessionWorkspaceIndex) {
+    responsesInput.push({
+      role: "user",
+      content: [{ type: "input_text", text: request.sessionWorkspaceIndex }],
+    });
+  }
   const body: Record<string, unknown> = {
     provider: gatewayProvider,
     model: request.model,
     instructions: request.systemPrompt,
-    input: await toResponsesInput(
-      provider,
-      request.messages,
-      request.parsedFileContext,
-    ),
+    input: responsesInput,
     ...(provider === "vertexai"
       ? { region: "global" }
       : request.region && request.region !== "provider_managed"

@@ -267,15 +267,27 @@ export async function generateGoogleContent(
     void stream?.return(undefined);
   };
   timeout.signal.addEventListener("abort", abort, { once: true });
+  const googleContents = await toGoogleContents(
+    request.messages,
+    provider,
+    timeout.signal,
+    request.parsedFileContext,
+  );
+  if (request.sessionWorkspaceIndex) {
+    const last = googleContents[googleContents.length - 1];
+    if (last && last.role === "user" && Array.isArray(last.parts)) {
+      last.parts = [...last.parts, { text: request.sessionWorkspaceIndex }];
+    } else {
+      googleContents.push({
+        role: "user",
+        parts: [{ text: request.sessionWorkspaceIndex }],
+      });
+    }
+  }
   try {
     stream = await client.models.generateContentStream({
       model: request.model,
-      contents: await toGoogleContents(
-        request.messages,
-        provider,
-        timeout.signal,
-        request.parsedFileContext,
-      ),
+      contents: googleContents,
       config,
     });
     timeout.reset("stream");

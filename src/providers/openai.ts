@@ -78,10 +78,20 @@ async function generateOpenAI(
     );
   }
 
+  const openaiInput = await toOpenAIInput(
+    request.messages,
+    request.parsedFileContext,
+  );
+  if (request.sessionWorkspaceIndex) {
+    openaiInput.push({
+      role: "user",
+      content: [{ type: "input_text", text: request.sessionWorkspaceIndex }],
+    });
+  }
   const body: Record<string, unknown> = {
     model: request.model,
     instructions: request.systemPrompt,
-    input: await toOpenAIInput(request.messages, request.parsedFileContext),
+    input: openaiInput,
     ...(request.maxTokens
       ? { max_output_tokens: request.maxTokens }
       : {}),

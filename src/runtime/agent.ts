@@ -90,12 +90,14 @@ import {
   buildActionOutputStorageKey,
   buildRunInputStorageKey,
   buildRunOutputStorageKey,
+  buildSessionStorageIndexMessage,
   buildSessionStoragePromptSection,
   buildSubagentOutputStorageKey,
   executeSessionStorageTool,
   hydrateSessionRefs,
   SESSION_DATA_INLINE_STORE_BYTES,
   SESSION_DATA_OFFLOAD_BYTES,
+  SESSION_DATA_SUBAGENT_INLINE_STORE_BYTES,
   SESSION_STORAGE_TOOL_NAMES,
   sessionStorageToolDefinitions,
   withSessionRefSchema,
@@ -1508,8 +1510,11 @@ export class RuntimeAgent implements AgentRuntime {
                 variables,
                 availableToolNames,
                 mcpTools,
-                sessionStorageEnabled ? storedEntries : undefined,
+                sessionStorageEnabled,
               ),
+              sessionWorkspaceIndex: sessionStorageEnabled
+                ? buildSessionStorageIndexMessage(storedEntries)
+                : undefined,
               messages,
               tools: providerTools,
               publishOutput: (output) => {
@@ -2858,6 +2863,7 @@ export class RuntimeAgent implements AgentRuntime {
                   ),
                   output.output,
                   dataHandle,
+                  { minStoreBytes: SESSION_DATA_SUBAGENT_INLINE_STORE_BYTES },
                 );
                 output.output = tiered.llmPayload;
               }
@@ -3053,6 +3059,7 @@ export class RuntimeAgent implements AgentRuntime {
               ),
               result.output,
               dataHandle,
+              { minStoreBytes: SESSION_DATA_SUBAGENT_INLINE_STORE_BYTES },
             );
             llmSubagentOutput = tiered.llmPayload;
           }
@@ -4389,7 +4396,7 @@ function buildSystemPrompt(
   variables: Record<string, string>,
   availableActionNames: string[],
   mcpTools: AvailableMcpTool[],
-  sessionStorageEntries?: SessionDataEntryMeta[],
+  sessionStorageEnabled = false,
 ): string {
   const sections = [renderPrompt(manifest.systemPrompt, variables)];
   if (availableActionNames.length > 0) {
@@ -4474,8 +4481,8 @@ function buildSystemPrompt(
       ].join("\n\n"),
     );
   }
-  if (sessionStorageEntries !== undefined) {
-    sections.push(buildSessionStoragePromptSection(sessionStorageEntries));
+  if (sessionStorageEnabled) {
+    sections.push(buildSessionStoragePromptSection());
   }
   return sections.join("\n\n");
 }

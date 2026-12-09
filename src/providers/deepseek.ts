@@ -101,6 +101,9 @@ async function generateDeepSeek(
         request.messages,
         request.parsedFileContext,
       )),
+      ...(request.sessionWorkspaceIndex
+        ? [{ role: "user", content: request.sessionWorkspaceIndex }]
+        : []),
     ],
     stream: true,
     stream_options: {
