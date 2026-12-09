@@ -1,5 +1,11 @@
 # orchajs
 
+## 1.1.2
+
+### Patch Changes
+
+- [#167](https://github.com/Amarsia/orcha/pull/167) [`a4958a1`](https://github.com/Amarsia/orcha/commit/a4958a1eb33d365c56115eb5ef2f71ab92e941bc) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Fix `.orcha/parsed` directory resolution in Node so parsed files stay inside `<storage.directory>/parsed` when `storage.directory` is configured directly to `.orcha` (or any custom directory not ending in `sessions`), instead of escaping one level up into `<projectRoot>/parsed`.
+
 ## 1.1.1
 
 ### Patch Changes
