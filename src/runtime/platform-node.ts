@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { syncAmarsiaProject } from "../amarsia/sync.js";
 import { createSessionStore } from "../storage/create-store.js";
 import { NodeFileSessionDataStore } from "../storage/node-session-data-store.js";
@@ -77,7 +77,9 @@ export const nodeRuntimePlatform: RuntimePlatform = {
       projectRoot,
       configuration.storage?.directory ?? ".orcha/sessions",
     );
-    return resolve(sessionsDir, "..", "parsed");
+    return basename(sessionsDir) === "sessions"
+      ? resolve(sessionsDir, "..", "parsed")
+      : resolve(sessionsDir, "parsed");
   },
   syncProject({ configuration, bundle, projectRoot }) {
     if (!configuration.amarsia?.key) {
