@@ -1,4 +1,14 @@
 export { OrchaError } from "./errors.js";
+export {
+  assertSupportedLocalFile,
+  cleanupSessionParsedFiles,
+  parseDocumentBytes,
+} from "./file-parser.js";
+export type {
+  ExtractedDocumentImage,
+  LocalFileKind,
+  ParsedLocalDocument,
+} from "./file-parser.js";
 export type {
   Orcha,
   OrchaClient,
@@ -59,6 +69,7 @@ export type {
   FailedRunResult,
   FileContent,
   FilePathContentInput,
+  InlineFileContentInput,
   JsonContent,
   LocalFileContent,
   LocalActionRuntimeConfiguration,

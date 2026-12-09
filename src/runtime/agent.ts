@@ -7,6 +7,7 @@ import {
 } from "../errors.js";
 import { sanitizeErrorMessage } from "../amarsia/analytics.js";
 import {
+  normalizeInlineFile,
   normalizeLocalFile,
   normalizeUrlContent,
 } from "../file-content.js";
@@ -131,6 +132,7 @@ export class RuntimeAgent implements AgentRuntime {
   readonly #configuration: ProjectConfiguration;
   readonly #store: SessionStore;
   readonly #dataStore: SessionDataStore;
+  readonly #parsedDir?: string;
   readonly #activeSessions: Set<string>;
   readonly #sessionControls: Map<string, RuntimeSessionControl>;
   readonly #backgroundSessionMutations = new Set<string>();
@@ -156,6 +158,7 @@ export class RuntimeAgent implements AgentRuntime {
     configuration: ProjectConfiguration;
     store: SessionStore;
     dataStore?: SessionDataStore;
+    parsedDir?: string;
     activeSessions: Set<string>;
     sessionControls?: Map<string, RuntimeSessionControl>;
     generateProviderResponse: ProviderResponseGenerator;
@@ -169,6 +172,7 @@ export class RuntimeAgent implements AgentRuntime {
     this.#configuration = options.configuration;
     this.#store = options.store;
     this.#dataStore = options.dataStore ?? new MemorySessionDataStore();
+    this.#parsedDir = options.parsedDir;
     this.#activeSessions = options.activeSessions;
     this.#sessionControls = options.sessionControls ?? new Map();
     this.#generateProviderResponse = options.generateProviderResponse;
@@ -518,6 +522,7 @@ export class RuntimeAgent implements AgentRuntime {
     message: string,
     createSession: boolean,
     lineage?: SessionLineage,
+    errorCode: OrchaErrorCode = "invalid_input",
   ): Promise<RunResult> {
     return this.#withSessionExecutionLock(sessionId, async () => {
       const events = await this.#readSession(sessionId);
@@ -574,14 +579,14 @@ export class RuntimeAgent implements AgentRuntime {
           status: "failed",
           durationMs: 0,
           error: {
-            code: "invalid_input",
+            code: errorCode,
             message,
             retryable: false,
           },
         }),
       );
       await this.#store.append(sessionId, rejectedEvents);
-      return failure(sessionId, "invalid_input", message);
+      return failure(sessionId, errorCode, message);
     });
   }
 
@@ -1003,6 +1008,7 @@ export class RuntimeAgent implements AgentRuntime {
         error instanceof Error ? error.message : String(error),
         createSession,
         lineage,
+        error instanceof OrchaError ? error.code : "invalid_input",
       );
     }
     if (!content) {
@@ -1416,7 +1422,11 @@ export class RuntimeAgent implements AgentRuntime {
         ...new Set([...localActionNames, ...capabilities]),
       ];
       const mcpTools = await this.#mcp.tools(signal);
-      const storedEntries = await dataHandle.list();
+      const storedEntries = (await dataHandle.list()).filter(
+        (entry) =>
+          !entry.key.startsWith("parsed_file:") &&
+          !entry.key.startsWith("file_blob:"),
+      );
       const hasWorkflowTools =
         availableToolNames.length > 0 ||
         mcpTools.length > 0 ||
@@ -1510,6 +1520,11 @@ export class RuntimeAgent implements AgentRuntime {
               trace: {
                 agentExternalId: this.#agentKey,
                 sessionId,
+              },
+              parsedFileContext: {
+                sessionId,
+                dataStore: this.#dataStore,
+                parsedDir: this.#parsedDir,
               },
             }),
           signal,
@@ -3842,6 +3857,23 @@ function normalizeContentItems(
             ? record.mimeType
             : undefined,
           projectRoot,
+        ),
+      );
+      continue;
+    }
+    if (
+      record.data !== undefined &&
+      typeof record.fileName === "string" &&
+      record.fileName.trim() &&
+      (record.type === undefined || record.type === "file")
+    ) {
+      normalized.push(
+        normalizeInlineFile(
+          record.data as Uint8Array | ArrayBuffer | string,
+          record.fileName,
+          typeof record.mimeType === "string"
+            ? record.mimeType
+            : undefined,
         ),
       );
       continue;

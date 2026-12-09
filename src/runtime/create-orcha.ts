@@ -103,7 +103,11 @@ class OrchaRuntimeCore implements Orcha {
     const projectRoot = this.#platform.projectRoot(configuration);
     const bundle = configuration.bundle ?? this.#resolveBundle(configuration);
     const inferenceEnabled = configuration.amarsia?.inference === true;
-    if (isRegistryCompilationActive()) {
+    const isBuildTimeEvaluation =
+      isRegistryCompilationActive() ||
+      (typeof process !== "undefined" &&
+        process.env?.NEXT_PHASE === "phase-production-build");
+    if (isBuildTimeEvaluation) {
       this.#bundle = bundle;
       this.#inferenceEnabled = inferenceEnabled;
       this.#cloudStorageEnabled =
@@ -232,6 +236,10 @@ class OrchaRuntimeCore implements Orcha {
         configuration: runtimeConfiguration,
         store: createRuntimeStore(manifest),
         dataStore,
+        parsedDir: this.#platform.resolveParsedFilesDirectory?.({
+          configuration,
+          projectRoot,
+        }),
         activeSessions: this.#activeSessions,
         sessionControls: this.#sessionControls,
         generateProviderResponse,

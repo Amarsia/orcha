@@ -1,8 +1,12 @@
 import { OrchaError } from "../errors.js";
-import { readLocalFileContent } from "../file-content.js";
+import {
+  classifyLocalFile,
+  prepareLocalFileForProvider,
+} from "../file-parser.js";
 import { readServerSentEvents } from "../providers/sse.js";
 import { createProviderTimeout } from "../providers/timeout.js";
 import type {
+  ParsedFileStorageContext,
   ProviderAssistantBlock,
   ProviderMessage,
   ProviderRequest,
@@ -50,7 +54,10 @@ export interface AmarsiaInferenceConfiguration {
   endpoint?: string;
 }
 
-const gatewayMessageCache = new WeakMap<ProviderMessage, unknown[]>();
+const gatewayMessageCache = new WeakMap<
+  ProviderMessage,
+  Map<ProviderName, unknown[]>
+>();
 
 const SUPPORTED_AMARSIA_PROVIDERS = new Set<ProviderName>([
   "openai",
@@ -101,7 +108,11 @@ async function generateThroughAmarsia(
     provider: gatewayProvider,
     model: request.model,
     instructions: request.systemPrompt,
-    input: await toResponsesInput(request.messages),
+    input: await toResponsesInput(
+      provider,
+      request.messages,
+      request.parsedFileContext,
+    ),
     ...(provider === "vertexai"
       ? { region: "global" }
       : request.region && request.region !== "provider_managed"
@@ -190,20 +201,34 @@ function assertProviderSupportsMessageContent(
   if (!TEXT_ONLY_AMARSIA_PROVIDERS.has(provider)) {
     return;
   }
+  const checkBlock = (block: MessageContent): void => {
+    if (block.type === "text") {
+      return;
+    }
+    if (block.type === "file") {
+      const kind = classifyLocalFile(block.filePath, block.mimeType);
+      if (
+        kind === "text" ||
+        kind === "docx" ||
+        kind === "xlsx" ||
+        kind === "pptx"
+      ) {
+        return;
+      }
+      throw deepSeekMultimodalError(`${kind} (${block.mimeType})`);
+    }
+    throw deepSeekMultimodalError(block.type);
+  };
   for (const message of messages) {
     if (message.role === "user" && Array.isArray(message.content)) {
       for (const block of message.content) {
-        if (block.type !== "text") {
-          throw deepSeekMultimodalError(block.type);
-        }
+        checkBlock(block);
       }
     }
     if (message.role === "tool") {
       for (const result of message.results) {
         for (const block of result.contents ?? []) {
-          if (block.type !== "text") {
-            throw deepSeekMultimodalError(block.type);
-          }
+          checkBlock(block);
         }
       }
     }
@@ -213,7 +238,7 @@ function assertProviderSupportsMessageContent(
 function deepSeekMultimodalError(contentType: string): OrchaError {
   return new OrchaError(
     "unsupported_content_type",
-    `DeepSeek does not support multimodal content (received "${contentType}"). DeepSeek is text-only and cannot accept images, PDFs, or other file attachments.`,
+    `DeepSeek does not support multimodal content (received "${contentType}"). DeepSeek is text-only and cannot accept images, PDFs, or other binary attachments.`,
   );
 }
 
@@ -224,18 +249,25 @@ function gatewayRequestError(
   const detail =
     message?.trim() ||
     `Amarsia inference request failed with HTTP ${statusCode}.`;
-  if (/does not support multimodal|text-only/i.test(detail)) {
+  if (
+    /does not support multimodal|does not support document|unsupported.*mime|text-only/i.test(
+      detail,
+    )
+  ) {
     return new OrchaError("unsupported_content_type", detail);
   }
   return new Error(detail);
 }
 
 async function toResponsesInput(
+  provider: ProviderName,
   messages: ProviderMessage[],
+  parsedFileContext?: ParsedFileStorageContext,
 ): Promise<unknown[]> {
   const chunks = await Promise.all(
     messages.map(async (message): Promise<unknown[]> => {
-      const cached = gatewayMessageCache.get(message);
+      const perProvider = gatewayMessageCache.get(message);
+      const cached = perProvider?.get(provider);
       if (cached) {
         return cached;
       }
@@ -247,14 +279,24 @@ async function toResponsesInput(
           content:
             typeof message.content === "string"
               ? message.content
-              : await Promise.all(
-                  message.content.map(toResponsesUserContent),
-                ),
+              : (
+                  await Promise.all(
+                    message.content.map((item) =>
+                      toResponsesUserContent(item, provider, parsedFileContext),
+                    ),
+                  )
+                ).flat(),
         });
       } else if (message.role === "tool") {
         for (const result of message.results) {
           const contents = result.contents?.length
-            ? await Promise.all(result.contents.map(toResponsesUserContent))
+            ? (
+                await Promise.all(
+                  result.contents.map((item) =>
+                    toResponsesUserContent(item, provider, parsedFileContext),
+                  ),
+                )
+              ).flat()
             : undefined;
           converted.push({
             type: "function_call_output",
@@ -301,7 +343,9 @@ async function toResponsesInput(
         }
       }
 
-      gatewayMessageCache.set(message, converted);
+      const nextMap = perProvider ?? new Map<ProviderName, unknown[]>();
+      nextMap.set(provider, converted);
+      gatewayMessageCache.set(message, nextMap);
       return converted;
     }),
   );
@@ -310,33 +354,72 @@ async function toResponsesInput(
 
 async function toResponsesUserContent(
   content: MessageContent,
-): Promise<unknown> {
+  provider: ProviderName,
+  parsedFileContext?: ParsedFileStorageContext,
+): Promise<unknown[]> {
   if (content.type === "text") {
-    return { type: "input_text", text: content.text };
+    return [{ type: "input_text", text: content.text }];
   }
   if (content.type === "file") {
-    const file = await readLocalFileContent(content);
-    return content.mimeType.startsWith("image/")
-      ? {
-          type: "input_image",
-          image_url: file.dataUri,
-          detail: "auto",
+    const prepared = await prepareLocalFileForProvider(
+      content,
+      provider,
+      parsedFileContext,
+    );
+    if (prepared.mode === "parsed_text") {
+      const blocks: unknown[] = [
+        {
+          type: "input_text",
+          text:
+            TEXT_ONLY_AMARSIA_PROVIDERS.has(provider) &&
+            prepared.document.images.length > 0
+              ? `${prepared.document.formattedText}\n\n[Note: ${prepared.document.images.length} embedded image${prepared.document.images.length === 1 ? "" : "s"} in this file were omitted because ${provider} is text-only.]`
+              : prepared.document.formattedText,
+        },
+      ];
+      if (!TEXT_ONLY_AMARSIA_PROVIDERS.has(provider)) {
+        for (const img of prepared.document.images) {
+          blocks.push({
+            type: "input_image",
+            image_url: img.dataUri,
+            detail: "auto",
+          });
         }
-      : {
-          type: "input_file",
-          file_data: file.dataUri,
-          filename: file.fileName,
-        };
+      }
+      return blocks;
+    }
+    return [
+      prepared.kind === "image"
+        ? {
+            type: "input_image",
+            image_url: prepared.dataUri,
+            detail: "auto",
+          }
+        : {
+            type: "input_file",
+            file_data: prepared.dataUri,
+            filename: prepared.fileName,
+            mime_type: prepared.mimeType,
+          },
+    ];
   }
   if (content.type === "image") {
-    return {
-      type: "input_image",
-      image_url: content.fileUri,
-      detail: "auto",
-    };
+    return [
+      {
+        type: "input_image",
+        image_url: content.fileUri,
+        detail: "auto",
+      },
+    ];
   }
   if (content.type === "url") {
-    return { type: "input_file", file_url: content.fileUri };
+    return [
+      {
+        type: "input_file",
+        file_url: content.fileUri,
+        mime_type: content.mimeType,
+      },
+    ];
   }
   throw new OrchaError(
     "unsupported_content_type",
