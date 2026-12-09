@@ -1363,23 +1363,38 @@ export async function inflateRawWithDecompressionStream(
   const writer = stream.writable.getWriter();
   const copy = new Uint8Array(slice.byteLength);
   copy.set(slice);
-  const writePromise = writer.write(copy).then(() => writer.close());
+  let writeError: unknown;
+  const writePromise = writer
+    .write(copy)
+    .then(() => writer.close())
+    .catch((error) => {
+      writeError = error;
+    });
   const reader = stream.readable.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    if (value) {
-      total += value.byteLength;
-      if (total > maxOutputLength) {
-        await reader.cancel().catch(() => {});
-        throw new Error("Decompressed output exceeds maxOutputLength.");
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxOutputLength) {
+          await reader.cancel().catch(() => {});
+          await writer.abort().catch(() => {});
+          await writePromise;
+          throw new Error("Decompressed output exceeds maxOutputLength.");
+        }
+        chunks.push(value);
       }
-      chunks.push(value);
     }
+  } finally {
+    reader.releaseLock();
   }
   await writePromise;
+  if (writeError !== undefined) {
+    throw writeError;
+  }
   const merged = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
