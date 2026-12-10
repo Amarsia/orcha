@@ -1,5 +1,11 @@
 # orchajs
 
+## 1.1.4
+
+### Patch Changes
+
+- [#171](https://github.com/Amarsia/orcha/pull/171) [`58961ee`](https://github.com/Amarsia/orcha/commit/58961ee441520ea199ae0dec2e6cd34acc39e223) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Make `orcha.init()` idempotent across repeated top-level module evaluations (such as Next.js App Router multi-route chunks and `next build`) and support atomic hot-reloading in development when agent instructions, actions, or configuration change under HMR.
+
 ## 1.1.3
 
 ### Patch Changes
