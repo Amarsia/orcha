@@ -3403,10 +3403,8 @@ test(
     client.init(configuration);
     const first = await client.testAgent.run("First message.").result;
     assert.equal(first.status, "completed");
-    assert.throws(
-      () => client.init(configuration),
-      /already initialized/,
-    );
+    // Re-evaluating top-level orcha.init() with the same config/bundle is idempotent.
+    assert.equal(client.init(configuration), client);
 
     provider = "openai";
     await client.close();
