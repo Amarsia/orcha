@@ -1,5 +1,11 @@
 # orchajs
 
+## 1.1.3
+
+### Patch Changes
+
+- [#169](https://github.com/Amarsia/orcha/pull/169) [`9c9764f`](https://github.com/Amarsia/orcha/commit/9c9764f3ac4f9704c750c1e76bc4866aba9cf45a) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Remove all `peerDependencies` from `orchajs` to prevent npm `ERESOLVE` install failures across React, Next.js, Vite, Node, and React Native projects (including the `@react-native-async-storage/async-storage` -> `react-native` -> `react@^19.3.0` conflict). Add host-project module resolution fallback for optional runtime packages under strict package managers such as pnpm, and extend `orchajs build` and project loading to automatically install optional sandbox and SQLite dependencies when configured.
+
 ## 1.1.2
 
 ### Patch Changes
