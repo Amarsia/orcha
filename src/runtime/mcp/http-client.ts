@@ -1,5 +1,4 @@
-import { Client } from "@modelcontextprotocol/sdk/client";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { importOptionalModule } from "../optional-module.js";
 import type { CompiledMcpServerManifest } from "../../types.js";
 import type {
   McpClientConnection,
@@ -16,6 +15,16 @@ export async function createHttpMcpClient(
       `MCP transport "${server.transport}" is not available in this runtime.`,
     );
   }
+  const [{ Client }, { StreamableHTTPClientTransport }] = await Promise.all([
+    importOptionalModule(
+      "@modelcontextprotocol/sdk/client",
+      () => import("@modelcontextprotocol/sdk/client"),
+    ),
+    importOptionalModule(
+      "@modelcontextprotocol/sdk/client/streamableHttp.js",
+      () => import("@modelcontextprotocol/sdk/client/streamableHttp.js"),
+    ),
+  ]);
   const client = new Client({
     name: "orchajs",
     version: "1.0.0",

@@ -8,7 +8,6 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { watch } from "chokidar";
@@ -16,6 +15,7 @@ import { orcha } from "../orcha.js";
 import type { OrchaClient } from "../orcha.js";
 import { loadProject } from "../project-loader.js";
 import { RuntimeAgent } from "../runtime/agent.js";
+import { resolveOptionalAssetPath } from "../runtime/node-module-loader.js";
 import { listTests, runTests } from "../testing.js";
 import type {
   AgentContentInput,
@@ -715,14 +715,17 @@ async function buildPlaygroundAssets(projectRoot: string): Promise<string> {
   let stylesheetPath: string;
   let logoPath: string;
   try {
-    scriptPath = fileURLToPath(
-      import.meta.resolve("@orchajs/playground-ui/playground.js"),
+    scriptPath = resolveOptionalAssetPath(
+      "@orchajs/playground-ui/playground.js",
+      [projectRoot],
     );
-    stylesheetPath = fileURLToPath(
-      import.meta.resolve("@orchajs/playground-ui/playground.css"),
+    stylesheetPath = resolveOptionalAssetPath(
+      "@orchajs/playground-ui/playground.css",
+      [projectRoot],
     );
-    logoPath = fileURLToPath(
-      import.meta.resolve("@orchajs/playground-ui/orcha-logo.svg"),
+    logoPath = resolveOptionalAssetPath(
+      "@orchajs/playground-ui/orcha-logo.svg",
+      [projectRoot],
     );
   } catch (error) {
     throw new Error(

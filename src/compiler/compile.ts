@@ -5,9 +5,9 @@ import {
   readdirSync,
   statSync,
 } from "node:fs";
-import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { isBuiltInProvider } from "../providers/catalog.js";
+import { requireOptionalModule } from "../runtime/node-module-loader.js";
 import type {
   AgentConfiguration,
   AgentRegistration,
@@ -24,8 +24,6 @@ import type {
   SkillConfiguration,
   SubagentRegistration,
 } from "../types.js";
-
-const require = createRequire(import.meta.url);
 
 export function compileRegistry(
   registrations: Record<string, AgentRegistration>,
@@ -959,7 +957,9 @@ function validateEvaluationConfiguration(
 
 function loadEsbuildSync(): typeof import("esbuild").buildSync {
   try {
-    const esbuildModule = require("esbuild") as typeof import("esbuild");
+    const esbuildModule = requireOptionalModule<typeof import("esbuild")>(
+      "esbuild",
+    );
     return esbuildModule.buildSync;
   } catch (error) {
     throw new Error(

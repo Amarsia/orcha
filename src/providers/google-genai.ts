@@ -1,4 +1,5 @@
-import { GoogleGenAI } from "@google/genai/web";
+import type { GoogleGenAI } from "@google/genai/web";
+import { importOptionalModule } from "../runtime/optional-module.js";
 import type { ProviderConfiguration } from "../types.js";
 import { ClientPool } from "./client-pool.js";
 import {
@@ -12,6 +13,22 @@ import type {
 } from "./types.js";
 
 const googleGenAIClientPool = new ClientPool<GoogleGenAI>({ maxEntries: 16 });
+let googleGenAISdkPromise:
+  | Promise<typeof import("@google/genai/web")>
+  | undefined;
+
+function loadGoogleGenAISdk(): Promise<typeof import("@google/genai/web")> {
+  if (!googleGenAISdkPromise) {
+    googleGenAISdkPromise = importOptionalModule(
+      "@google/genai/web",
+      () => import("@google/genai/web"),
+    ).catch((error) => {
+      googleGenAISdkPromise = undefined;
+      throw error;
+    });
+  }
+  return googleGenAISdkPromise;
+}
 
 export const googleGenAIProvider: ProviderAdapter = {
   name: "googlegenai",
@@ -28,7 +45,7 @@ async function generateGoogleGenAI(
     );
   }
 
-  const client = getPooledGoogleGenAIClient(configuration);
+  const client = await getPooledGoogleGenAIClient(configuration);
   return generateGoogleContent(
     toGoogleContentClient(client),
     request,
@@ -36,9 +53,10 @@ async function generateGoogleGenAI(
   );
 }
 
-function getPooledGoogleGenAIClient(
+async function getPooledGoogleGenAIClient(
   configuration: ProviderConfiguration,
-): GoogleGenAI {
+): Promise<GoogleGenAI> {
+  const { GoogleGenAI } = await loadGoogleGenAISdk();
   const cacheKey = JSON.stringify([
     configuration.apiKey,
     configuration.baseUrl ?? "",
