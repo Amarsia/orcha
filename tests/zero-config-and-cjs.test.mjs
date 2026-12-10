@@ -309,3 +309,68 @@ test("development runtime recompiles updated orcha/ files instead of loading sta
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("repeated orcha.init() calls are idempotent across route chunks and hot-reload edited agents in dev", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "orchajs-idempotent-init-"));
+  try {
+    await createZeroConfigFixture(root);
+    await mkdir(resolve(root, "node_modules"), { recursive: true });
+    await symlink(repositoryRoot, resolve(root, "node_modules/orchajs"), "dir");
+
+    const scriptPath = resolve(root, "simulate-nextjs-routes.mjs");
+    await writeFile(
+      scriptPath,
+      [
+        `import { writeFileSync } from "node:fs";`,
+        `import { resolve } from "node:path";`,
+        `import { orcha } from "orchajs";`,
+        `const config = {`,
+        `  providers: { openai: "test-key" },`,
+        `  agents: { assistant: "./assistant" },`,
+        `};`,
+        `const first = orcha.init(config);`,
+        `const firstAgent = orcha.assistant;`,
+        `const second = orcha.init(config);`,
+        `const secondAgent = orcha.assistant;`,
+        `writeFileSync(`,
+        `  resolve(process.cwd(), "orcha/assistant/instructions.md"),`,
+        `  "You are a hot-reloaded assistant.\\n",`,
+        `  "utf8",`,
+        `);`,
+        `const third = orcha.init(config);`,
+        `const thirdAgent = orcha.assistant;`,
+        `const promptAfterHmr = orcha.getCompiledBundle().agents.assistant.systemPrompt;`,
+        `await orcha.close();`,
+        `process.stdout.write(JSON.stringify({`,
+        `  sameClientOnRepeat: first === second && second === third,`,
+        `  reusedAgentWhenUnchanged: firstAgent === secondAgent,`,
+        `  swappedAgentAfterHmr: secondAgent !== thirdAgent,`,
+        `  promptAfterHmr,`,
+        `}));`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const devRun = await executeFile(process.execPath, [scriptPath], {
+      cwd: root,
+    });
+    const devResult = JSON.parse(devRun.stdout);
+    assert.equal(devResult.sameClientOnRepeat, true);
+    assert.equal(devResult.reusedAgentWhenUnchanged, true);
+    assert.equal(devResult.swappedAgentAfterHmr, true);
+    assert.match(devResult.promptAfterHmr, /hot-reloaded assistant/);
+
+    // Verify production multi-route chunk evaluation stays idempotent with zero error.
+    const prodRun = await executeFile(process.execPath, [scriptPath], {
+      cwd: root,
+      env: { ...process.env, NODE_ENV: "production" },
+    });
+    const prodResult = JSON.parse(prodRun.stdout);
+    assert.equal(prodResult.sameClientOnRepeat, true);
+    assert.equal(prodResult.reusedAgentWhenUnchanged, true);
+    assert.equal(prodResult.swappedAgentAfterHmr, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -60,9 +60,19 @@ export type BundleResolver = (
   configuration: OrchaInitConfiguration,
 ) => CompiledBundle;
 
+interface InitFingerprint {
+  signature: string;
+  customStore: unknown;
+  otelRedact: unknown;
+  explicitBundle: CompiledBundle | undefined;
+}
+
 class OrchaRuntimeCore implements Orcha {
   #agents = new Map<string, AgentRuntime>();
   #bundle: CompiledBundle | undefined;
+  #bundleSignature: string | undefined;
+  #initFingerprint: InitFingerprint | undefined;
+  #buildTimeOnly = false;
   #inferenceEnabled = false;
   #cloudStorageEnabled = false;
   #sqliteStorageEnabled = false;
@@ -71,6 +81,7 @@ class OrchaRuntimeCore implements Orcha {
   #stores = new Set<SessionStore>();
   #dataStores = new Set<SessionDataStore>();
   #closing: Promise<void> | undefined;
+  readonly #draining = new Set<Promise<void>>();
   readonly #activeSessions = new Set<string>();
   readonly #sessionControls = new Map<
     string,
@@ -98,20 +109,44 @@ class OrchaRuntimeCore implements Orcha {
   }
 
   init(configuration: OrchaInitConfiguration): OrchaClient {
-    if (this.#bundle || this.#closing) {
+    if (this.#closing) {
       throw new Error(
-        "Orcha is already initialized. Await orcha.close() before initializing it again.",
+        "Orcha is currently closing. Await orcha.close() before initializing it again.",
       );
     }
+
     const projectRoot = this.#platform.projectRoot(configuration);
-    const bundle = configuration.bundle ?? this.#resolveBundle(configuration);
     const inferenceEnabled = configuration.amarsia?.inference === true;
     const isBuildTimeEvaluation =
       isRegistryCompilationActive() ||
       (typeof process !== "undefined" &&
         process.env?.NEXT_PHASE === "phase-production-build");
+    const nextFingerprint = createInitFingerprint(projectRoot, configuration);
+    const sameConfiguration = fingerprintsEqual(
+      this.#initFingerprint,
+      nextFingerprint,
+    );
+
+    // Fast path for repeated top-level orcha.init() evaluations (for example
+    // across Next.js App Router route chunks during `next build` or production).
+    if (
+      this.#bundle &&
+      sameConfiguration &&
+      (isBuildTimeEvaluation
+        ? this.#buildTimeOnly
+        : !this.#buildTimeOnly && isStaticPrecompiledEnvironment(configuration))
+    ) {
+      return this.#client as OrchaClient;
+    }
+
+    const bundle = configuration.bundle ?? this.#resolveBundle(configuration);
+    const nextBundleSignature = JSON.stringify(bundle);
+
     if (isBuildTimeEvaluation) {
       this.#bundle = bundle;
+      this.#bundleSignature = nextBundleSignature;
+      this.#initFingerprint = nextFingerprint;
+      this.#buildTimeOnly = true;
       this.#inferenceEnabled = inferenceEnabled;
       this.#cloudStorageEnabled =
         configuration.storage?.strategy === "cloud";
@@ -119,6 +154,19 @@ class OrchaRuntimeCore implements Orcha {
         configuration.storage?.strategy === "sqlite";
       return this.#client as OrchaClient;
     }
+
+    // In development, re-evaluating orcha/index.ts from another route chunk
+    // with identical configuration and unchanged compiled agents reuses the
+    // existing initialized runtime without disturbing active stores or MCP pools.
+    if (
+      this.#bundle &&
+      !this.#buildTimeOnly &&
+      sameConfiguration &&
+      this.#bundleSignature === nextBundleSignature
+    ) {
+      return this.#client as OrchaClient;
+    }
+
     if (inferenceEnabled && !configuration.amarsia?.key.trim()) {
       throw new Error(
         "Amarsia inference requires a non-empty amarsia.key.",
@@ -168,6 +216,9 @@ class OrchaRuntimeCore implements Orcha {
         `Production bundle expects local action runtime "${bundle.actionRuntime}".`,
       );
     }
+
+    const nextStores = new Set<SessionStore>();
+    const nextDataStores = new Set<SessionDataStore>();
     const createStore = (manifest: CompiledAgentManifest) =>
       this.#platform.createSessionStore({
         configuration,
@@ -182,22 +233,21 @@ class OrchaRuntimeCore implements Orcha {
     if (otelClient) {
       telemetryClients.push(otelClient);
     }
-    const telemetry =
+    const nextTelemetry =
       telemetryClients.length === 0
         ? undefined
         : telemetryClients.length === 1
           ? telemetryClients[0]
           : new CompositeRunTelemetryClient(telemetryClients);
-    this.#telemetry = telemetry;
     const createRuntimeStore = (manifest: CompiledAgentManifest) => {
       const store = createStore(manifest);
-      const runtimeStore = telemetry
-        ? withRunTelemetry({ store, manifest, client: telemetry })
+      const runtimeStore = nextTelemetry
+        ? withRunTelemetry({ store, manifest, client: nextTelemetry })
         : store;
-      this.#stores.add(runtimeStore);
+      nextStores.add(runtimeStore);
       return runtimeStore;
     };
-    const agents = new Map<string, AgentRuntime>();
+    const nextAgents = new Map<string, AgentRuntime>();
 
     const createRuntimeAgent = (
       manifest: CompiledAgentManifest,
@@ -213,7 +263,7 @@ class OrchaRuntimeCore implements Orcha {
           manifest,
         }) ??
         new MemorySessionDataStore();
-      this.#dataStores.add(dataStore);
+      nextDataStores.add(dataStore);
       const subagents = Object.fromEntries(
         Object.entries(manifest.subagents ?? {}).map(
           ([subagentName, subagentManifest]) => {
@@ -256,19 +306,37 @@ class OrchaRuntimeCore implements Orcha {
     };
 
     for (const [name, manifest] of Object.entries(bundle.agents)) {
-      agents.set(
+      nextAgents.set(
         name,
         createRuntimeAgent(manifest, false, new Set([name])),
       );
     }
 
+    // Atomically swap in the newly constructed runtime and drain any
+    // superseded resources (from HMR or hot re-init) in the background.
+    const previousResources =
+      this.#bundle && !this.#buildTimeOnly
+        ? {
+            telemetry: this.#telemetry,
+            stores: this.#stores,
+            dataStores: this.#dataStores,
+            agents: this.#agents,
+          }
+        : undefined;
+
     this.#bundle = bundle;
+    this.#bundleSignature = nextBundleSignature;
+    this.#initFingerprint = nextFingerprint;
+    this.#buildTimeOnly = false;
     this.#inferenceEnabled = inferenceEnabled;
     this.#cloudStorageEnabled =
       configuration.storage?.strategy === "cloud";
     this.#sqliteStorageEnabled =
       configuration.storage?.strategy === "sqlite";
-    this.#agents = agents;
+    this.#telemetry = nextTelemetry;
+    this.#stores = nextStores;
+    this.#dataStores = nextDataStores;
+    this.#agents = nextAgents;
     setOrchaRuntimeContext(this.#client as OrchaClient, {
       projectRoot,
       registrations: { ...configuration.agents },
@@ -276,6 +344,19 @@ class OrchaRuntimeCore implements Orcha {
       configuration: runtimeConfiguration,
       generateProviderResponse,
     });
+
+    if (previousResources) {
+      const drain: Promise<void> = closeRuntimeResources(previousResources, {})
+        .then(
+          () => undefined,
+          () => undefined,
+        )
+        .finally(() => {
+          this.#draining.delete(drain);
+        });
+      this.#draining.add(drain);
+    }
+
     return this.#client as OrchaClient;
   }
 
@@ -323,39 +404,30 @@ class OrchaRuntimeCore implements Orcha {
   async close(options: { timeoutMs?: number } = {}): Promise<void> {
     if (this.#closing) return this.#closing;
     const close = (async () => {
-      const backupOperations = [
-        this.#telemetry?.close(options),
-        ...[...this.#stores].map((store) =>
-          store.closeCloudStorage?.(options),
+      const [failure] = await Promise.all([
+        closeRuntimeResources(
+          {
+            telemetry: this.#telemetry,
+            stores: this.#stores,
+            dataStores: this.#dataStores,
+            agents: this.#agents,
+          },
+          options,
         ),
-        ...[...this.#dataStores].map((store) =>
-          store.closeCloudStorage?.(options),
-        ),
-      ].filter((operation): operation is Promise<void> =>
-        operation !== undefined
-      );
-      const resourceOperations = [
-        ...[...this.#agents.values()].flatMap((agent) =>
-          agent instanceof RuntimeAgent ? [agent._close()] : [],
-        ),
-      ];
-      const [, resourceResults] = await Promise.all([
-        Promise.allSettled(backupOperations),
-        Promise.allSettled(resourceOperations),
+        Promise.allSettled([...this.#draining]),
       ]);
-      const failure = resourceResults.find(
-        (result): result is PromiseRejectedResult =>
-          result.status === "rejected",
-      );
       this.#stores.clear();
       this.#dataStores.clear();
       this.#agents.clear();
       this.#telemetry = undefined;
       this.#bundle = undefined;
+      this.#bundleSignature = undefined;
+      this.#initFingerprint = undefined;
+      this.#buildTimeOnly = false;
       this.#inferenceEnabled = false;
       this.#cloudStorageEnabled = false;
       this.#sqliteStorageEnabled = false;
-      if (failure) throw failure.reason;
+      if (failure) throw failure;
     })();
     this.#closing = close;
     try {
@@ -391,6 +463,112 @@ class OrchaRuntimeCore implements Orcha {
   agent(name: string): AgentRuntime | undefined {
     return this.#agents.get(name);
   }
+}
+
+async function closeRuntimeResources(
+  resources: {
+    telemetry: RunTelemetryClient | undefined;
+    stores: Iterable<SessionStore>;
+    dataStores: Iterable<SessionDataStore>;
+    agents: Map<string, AgentRuntime>;
+  },
+  options: { timeoutMs?: number },
+): Promise<unknown> {
+  const backupOperations = [
+    resources.telemetry?.close(options),
+    ...[...resources.stores].map((store) =>
+      store.closeCloudStorage?.(options),
+    ),
+    ...[...resources.dataStores].map((store) =>
+      store.closeCloudStorage?.(options),
+    ),
+  ].filter((operation): operation is Promise<void> =>
+    operation !== undefined
+  );
+  const resourceOperations = [
+    ...[...resources.agents.values()].flatMap((agent) =>
+      agent instanceof RuntimeAgent ? [agent._close()] : [],
+    ),
+  ];
+  const [, resourceResults] = await Promise.all([
+    Promise.allSettled(backupOperations),
+    Promise.allSettled(resourceOperations),
+  ]);
+  const failure = resourceResults.find(
+    (result): result is PromiseRejectedResult =>
+      result.status === "rejected",
+  );
+  return failure?.reason;
+}
+
+function isStaticPrecompiledEnvironment(
+  configuration: OrchaInitConfiguration,
+): boolean {
+  if (configuration.bundle) {
+    return true;
+  }
+  if (typeof process === "undefined") {
+    return true;
+  }
+  return (
+    process.env?.ORCHA_USE_BUILD === "1" ||
+    process.env?.NODE_ENV === "production" ||
+    process.env?.AWS_LAMBDA_FUNCTION_NAME !== undefined ||
+    process.env?.AWS_EXECUTION_ENV?.startsWith("AWS_Lambda_") === true
+  );
+}
+
+function createInitFingerprint(
+  projectRoot: string,
+  configuration: OrchaInitConfiguration,
+): InitFingerprint {
+  const storageConfig = configuration.storage as
+    | Record<string, unknown>
+    | undefined;
+  const otelConfig = configuration.telemetry?.otel;
+  const normalizedOtel =
+    typeof otelConfig === "object" && otelConfig !== null
+      ? { ...otelConfig, redact: undefined }
+      : otelConfig;
+  const normalizedStorage = storageConfig
+    ? { ...storageConfig, store: undefined }
+    : undefined;
+
+  return {
+    signature: JSON.stringify({
+      projectRoot,
+      agents: configuration.agents,
+      providers: configuration.providers,
+      amarsia: configuration.amarsia,
+      actions: configuration.actions,
+      mcp: configuration.mcp,
+      storage: normalizedStorage,
+      telemetry: configuration.telemetry
+        ? { ...configuration.telemetry, otel: normalizedOtel }
+        : undefined,
+    }),
+    customStore: storageConfig?.store,
+    otelRedact:
+      typeof otelConfig === "object" && otelConfig !== null
+        ? otelConfig.redact
+        : undefined,
+    explicitBundle: configuration.bundle,
+  };
+}
+
+function fingerprintsEqual(
+  left: InitFingerprint | undefined,
+  right: InitFingerprint,
+): boolean {
+  if (!left) {
+    return false;
+  }
+  return (
+    left.signature === right.signature &&
+    left.customStore === right.customStore &&
+    left.otelRedact === right.otelRedact &&
+    left.explicitBundle === right.explicitBundle
+  );
 }
 
 function compiledProviderNames(
