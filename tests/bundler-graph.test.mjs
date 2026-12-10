@@ -48,6 +48,22 @@ test("default CommonJS Node entry keeps optional features out of consumer bundle
   await assertSafeDefaultGraph("dist-cjs/index.js", "cjs");
 });
 
+test("package.json declares no peerDependencies so platforms never collide on install", async () => {
+  const manifest = JSON.parse(
+    await readFile(resolve(repositoryRoot, "package.json"), "utf8"),
+  );
+  assert.equal(
+    manifest.peerDependencies,
+    undefined,
+    "orchajs must not declare peerDependencies that can trigger ERESOLVE across web, Node, and React Native apps",
+  );
+  assert.equal(
+    manifest.peerDependenciesMeta,
+    undefined,
+    "orchajs must not declare peerDependenciesMeta when no peerDependencies exist",
+  );
+});
+
 test("emitted declaration files avoid inline type import/export specifiers for older TypeScript consumers", async () => {
   const declarationFiles = await collectDeclarationFiles(
     resolve(repositoryRoot, "dist"),

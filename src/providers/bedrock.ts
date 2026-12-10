@@ -1,9 +1,7 @@
-import {
-  BedrockRuntimeClient,
-  ConverseStreamCommand,
-} from "@aws-sdk/client-bedrock-runtime";
 import type {
+  BedrockRuntimeClient,
   ContentBlock,
+  ConverseStreamCommand,
   ConverseStreamCommandInput,
   ConverseStreamOutput,
   DocumentFormat,
@@ -17,6 +15,7 @@ import { createHash } from "node:crypto";
 import { basename, extname } from "node:path";
 import { OrchaError } from "../errors.js";
 import { prepareLocalFileForProvider } from "../file-parser.js";
+import { importOptionalModule } from "../runtime/optional-module.js";
 import { resolveProviderStructuredOutput } from "../runtime/structured-output.js";
 import type {
   BedrockProviderConfiguration,
@@ -91,6 +90,24 @@ const bedrockClientPool = new ClientPool<BedrockRuntimeClient>({
 });
 const bedrockMessageCache = new WeakMap<ProviderMessage, Message>();
 const unsupportedCachePointModels = new Set<string>();
+let bedrockSdkPromise:
+  | Promise<typeof import("@aws-sdk/client-bedrock-runtime")>
+  | undefined;
+
+function loadBedrockSdk(): Promise<
+  typeof import("@aws-sdk/client-bedrock-runtime")
+> {
+  if (!bedrockSdkPromise) {
+    bedrockSdkPromise = importOptionalModule(
+      "@aws-sdk/client-bedrock-runtime",
+      () => import("@aws-sdk/client-bedrock-runtime"),
+    ).catch((error) => {
+      bedrockSdkPromise = undefined;
+      throw error;
+    });
+  }
+  return bedrockSdkPromise;
+}
 
 export const bedrockProvider: ProviderAdapter = {
   name: "bedrock",
@@ -109,13 +126,14 @@ async function generateBedrock(
     );
   }
 
-  const client = getPooledBedrockClient(bedrockConfiguration);
+  const client = await getPooledBedrockClient(bedrockConfiguration);
   return generateBedrockContent(client, request);
 }
 
-function getPooledBedrockClient(
+async function getPooledBedrockClient(
   configuration: BedrockProviderConfiguration,
-): BedrockRuntimeClient {
+): Promise<BedrockRuntimeClient> {
+  const { BedrockRuntimeClient } = await loadBedrockSdk();
   const cacheKey = JSON.stringify([
     configuration.region,
     configuration.baseUrl ?? "",
@@ -142,6 +160,7 @@ export async function generateBedrockContent(
   client: BedrockContentClient,
   request: ProviderRequest,
 ): Promise<ProviderResponse> {
+  const { ConverseStreamCommand } = await loadBedrockSdk();
   const timeout = createProviderTimeout({
     provider: "Amazon Bedrock",
     model: request.model,

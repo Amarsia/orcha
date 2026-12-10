@@ -1,4 +1,4 @@
-import { newQuickJSWASMModuleFromVariant } from "quickjs-emscripten-core";
+import { importOptionalModule } from "../optional-module.js";
 import type { CompiledActionManifest } from "../../types.js";
 import type { LocalActionContext } from "./context.js";
 
@@ -15,8 +15,15 @@ export async function executeSandboxedAction(
     throw new Error(`Action "${action.name}" has no compiled source.`);
   }
 
+  const { newQuickJSWASMModuleFromVariant } = await importOptionalModule(
+    "quickjs-emscripten-core",
+    () => import("quickjs-emscripten-core"),
+  );
   const quickJs = await newQuickJSWASMModuleFromVariant(
-    import("@jitl/quickjs-singlefile-cjs-release-sync"),
+    importOptionalModule(
+      "@jitl/quickjs-singlefile-cjs-release-sync",
+      () => import("@jitl/quickjs-singlefile-cjs-release-sync"),
+    ),
   );
   const runtime = quickJs.newRuntime();
   const timeoutMs = action.timeoutMs ?? 10_000;

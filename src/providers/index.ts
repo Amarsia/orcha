@@ -19,8 +19,12 @@ const loadedProviders = new Map<
 
 export const generateProviderResponse: ProviderResponseGenerator =
   async (name, configuration, request) => {
-    const provider = await loadProvider(name);
-    return provider.generate(configuration, request);
+    try {
+      const provider = await loadProvider(name);
+      return await provider.generate(configuration, request);
+    } catch (error) {
+      throw wrapMissingProviderDependency(name, error);
+    }
   };
 
 function loadProvider(name: ProviderName): Promise<ProviderAdapter> {
@@ -53,22 +57,32 @@ function loadProvider(name: ProviderName): Promise<ProviderAdapter> {
     })
     .catch((error: unknown) => {
       loadedProviders.delete(name);
-      const dependency = missingProviderDependency(name, error);
-      if (dependency) {
-        const nodeRequirement =
-          dependency === "@google/genai"
-            ? " Node.js 20 or newer is also required."
-            : "";
-        throw new OrchaError(
-          "provider_error",
-          `Provider "${name}" requires the optional "${dependency}" package.${nodeRequirement} Install it in the application that uses this provider.`,
-          { cause: error },
-        );
-      }
-      throw error;
+      throw wrapMissingProviderDependency(name, error);
     });
   loadedProviders.set(name, loading);
   return loading;
+}
+
+function wrapMissingProviderDependency(
+  name: ProviderName,
+  error: unknown,
+): unknown {
+  if (error instanceof OrchaError) {
+    return error;
+  }
+  const dependency = missingProviderDependency(name, error);
+  if (!dependency) {
+    return error;
+  }
+  const nodeRequirement =
+    dependency === "@google/genai"
+      ? " Node.js 20 or newer is also required."
+      : "";
+  return new OrchaError(
+    "provider_error",
+    `Provider "${name}" requires the optional "${dependency}" package.${nodeRequirement} Install it in the application that uses this provider.`,
+    { cause: error },
+  );
 }
 
 function missingProviderDependency(

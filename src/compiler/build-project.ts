@@ -18,6 +18,8 @@ import {
 import {
   ensureCompiledMcpDependencies,
   ensureProviderDependencies,
+  ensureSandboxDependencies,
+  ensureSqliteDependencies,
 } from "../providers/dependencies.js";
 import type {
   CompiledAgentManifest,
@@ -111,6 +113,7 @@ export async function buildProject(
     const compiledBundle = orcha.getCompiledBundle();
     const inferenceEnabled = orcha.isInferenceEnabled();
     const cloudStorageEnabled = orcha.isCloudStorageEnabled();
+    const sqliteStorageEnabled = orcha.isSqliteStorageEnabled();
     await orcha.close();
     compilationRuntimeCreated = false;
     if (
@@ -169,6 +172,10 @@ export async function buildProject(
       (agent) => Object.keys(agent.mcpServers ?? {}).length > 0,
     );
     await ensureCompiledMcpDependencies(compiledBundle, projectRoot);
+    await ensureSandboxDependencies(compiledBundle, projectRoot);
+    if (target === "node") {
+      await ensureSqliteDependencies(sqliteStorageEnabled, projectRoot);
+    }
     const mcpRuntimeSource = hasMcp
       ? createMcpRuntimeSource(target)
       : "";

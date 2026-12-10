@@ -1,10 +1,8 @@
 import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { buildProject } from "../compiler/build-project.js";
 import { loadProjectEnvironment } from "../env.js";
-
-const require = createRequire(import.meta.url);
+import { requireOptionalModule } from "../runtime/node-module-loader.js";
 
 export type RuntimeBuildTarget = "node" | "browser" | "react-native";
 
@@ -62,7 +60,10 @@ export function watchRuntimeTargets(
   }
   let watchFn: typeof import("chokidar").watch;
   try {
-    const chokidarModule = require("chokidar") as typeof import("chokidar");
+    const chokidarModule = requireOptionalModule<typeof import("chokidar")>(
+      "chokidar",
+      [projectRoot],
+    );
     watchFn = chokidarModule.watch;
   } catch {
     return;

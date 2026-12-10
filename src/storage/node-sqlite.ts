@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
-import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
+import { requireOptionalModule } from "../runtime/node-module-loader.js";
 import type { SessionEvent, SessionStore } from "../types.js";
 import {
   assertValidSessionDataKey,
@@ -528,9 +528,9 @@ export class NodeSqliteSessionDataStore implements SessionDataStore {
 
 function loadDatabaseConstructor(): SqliteDatabaseConstructor {
   try {
-    const loaded = createRequire(import.meta.url)("better-sqlite3") as
-      | SqliteDatabaseConstructor
-      | { default: SqliteDatabaseConstructor };
+    const loaded = requireOptionalModule<
+      SqliteDatabaseConstructor | { default: SqliteDatabaseConstructor }
+    >("better-sqlite3");
     return "default" in loaded ? loaded.default : loaded;
   } catch (error) {
     throw new Error(

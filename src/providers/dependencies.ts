@@ -11,6 +11,11 @@ import type {
   CompiledBundle,
 } from "../types.js";
 
+export interface DependencySpec {
+  packageName: string;
+  installSpec: string;
+}
+
 const providerDependencies = {
   bedrock: {
     packageName: "@aws-sdk/client-bedrock-runtime",
@@ -26,7 +31,7 @@ const providerDependencies = {
   },
 } as const;
 
-const mcpDependencies = [
+const mcpDependencies: readonly DependencySpec[] = [
   {
     packageName: "@modelcontextprotocol/sdk",
     installSpec: "@modelcontextprotocol/sdk@1.32.1",
@@ -35,7 +40,31 @@ const mcpDependencies = [
     packageName: "zod",
     installSpec: "zod@3.25.76",
   },
-] as const;
+];
+
+const sandboxDependencies: readonly DependencySpec[] = [
+  {
+    packageName: "quickjs-emscripten-core",
+    installSpec: "quickjs-emscripten-core@0.32.0",
+  },
+  {
+    packageName: "@jitl/quickjs-singlefile-cjs-release-sync",
+    installSpec: "@jitl/quickjs-singlefile-cjs-release-sync@0.32.0",
+  },
+];
+
+const sqliteDependencies: readonly DependencySpec[] = [
+  {
+    packageName: "better-sqlite3",
+    installSpec: "better-sqlite3@11.10.0",
+  },
+];
+
+type DependencyKind =
+  | "provider"
+  | "MCP"
+  | "sandbox"
+  | "SQLite storage";
 
 const installations = new Map<string, Promise<void>>();
 
@@ -58,7 +87,6 @@ export async function ensureProviderDependencies(
   providerNames: readonly string[],
   projectRoot: string,
 ): Promise<void> {
-  const declaredPackages = await readDeclaredPackages(projectRoot);
   const dependencies = [
     ...new Map(
       providerNames.flatMap((providerName) => {
@@ -71,15 +99,8 @@ export async function ensureProviderDependencies(
           : [];
       }),
     ).values(),
-  ].filter(
-    (dependency) =>
-      !declaredPackages.has(dependency.packageName) ||
-      !isInstalled(dependency.packageName, projectRoot),
-  );
-  if (dependencies.length === 0) {
-    return;
-  }
-  return ensureDependencies(dependencies, projectRoot, "provider");
+  ];
+  return ensureMissingDependencies(dependencies, projectRoot, "provider");
 }
 
 export async function ensureCompiledMcpDependencies(
@@ -92,8 +113,47 @@ export async function ensureCompiledMcpDependencies(
   if (!hasMcp) {
     return;
   }
+  return ensureMissingDependencies(mcpDependencies, projectRoot, "MCP");
+}
+
+export async function ensureSandboxDependencies(
+  bundle: CompiledBundle,
+  projectRoot: string,
+): Promise<void> {
+  if (bundle.actionRuntime !== "sandbox") {
+    return;
+  }
+  return ensureMissingDependencies(
+    sandboxDependencies,
+    projectRoot,
+    "sandbox",
+  );
+}
+
+export async function ensureSqliteDependencies(
+  enabled: boolean,
+  projectRoot: string,
+): Promise<void> {
+  if (!enabled) {
+    return;
+  }
+  return ensureMissingDependencies(
+    sqliteDependencies,
+    projectRoot,
+    "SQLite storage",
+  );
+}
+
+async function ensureMissingDependencies(
+  candidates: readonly DependencySpec[],
+  projectRoot: string,
+  kind: DependencyKind,
+): Promise<void> {
+  if (candidates.length === 0) {
+    return;
+  }
   const declaredPackages = await readDeclaredPackages(projectRoot);
-  const missing = mcpDependencies.filter(
+  const missing = candidates.filter(
     (dependency) =>
       !declaredPackages.has(dependency.packageName) ||
       !isInstalled(dependency.packageName, projectRoot),
@@ -101,16 +161,13 @@ export async function ensureCompiledMcpDependencies(
   if (missing.length === 0) {
     return;
   }
-  return ensureDependencies(missing, projectRoot, "MCP");
+  return ensureDependencies(missing, projectRoot, kind);
 }
 
 async function ensureDependencies(
-  dependencies: ReadonlyArray<{
-    packageName: string;
-    installSpec: string;
-  }>,
+  dependencies: readonly DependencySpec[],
   projectRoot: string,
-  kind: "provider" | "MCP",
+  kind: DependencyKind,
 ): Promise<void> {
   const key = `${projectRoot}:${dependencies
     .map((dependency) => dependency.packageName)
@@ -191,12 +248,9 @@ function isInstalled(
 }
 
 async function installDependencies(
-  dependencies: ReadonlyArray<{
-    packageName: string;
-    installSpec: string;
-  }>,
+  dependencies: readonly DependencySpec[],
   projectRoot: string,
-  kind: "provider" | "MCP",
+  kind: DependencyKind,
 ): Promise<void> {
   const packageManager = detectPackageManager(projectRoot);
   const packageNames = dependencies.map(

@@ -51,6 +51,8 @@ export interface Orcha {
   isInferenceEnabled(): boolean;
   /** @internal Used to include cloud storage only when selected. */
   isCloudStorageEnabled(): boolean;
+  /** @internal Used to ensure SQLite runtime dependencies when selected. */
+  isSqliteStorageEnabled(): boolean;
 }
 
 export type OrchaClient = Orcha & Record<string, AgentRuntime>;
@@ -63,6 +65,7 @@ class OrchaRuntimeCore implements Orcha {
   #bundle: CompiledBundle | undefined;
   #inferenceEnabled = false;
   #cloudStorageEnabled = false;
+  #sqliteStorageEnabled = false;
   #client: OrchaClient | undefined;
   #telemetry: RunTelemetryClient | undefined;
   #stores = new Set<SessionStore>();
@@ -112,6 +115,8 @@ class OrchaRuntimeCore implements Orcha {
       this.#inferenceEnabled = inferenceEnabled;
       this.#cloudStorageEnabled =
         configuration.storage?.strategy === "cloud";
+      this.#sqliteStorageEnabled =
+        configuration.storage?.strategy === "sqlite";
       return this.#client as OrchaClient;
     }
     if (inferenceEnabled && !configuration.amarsia?.key.trim()) {
@@ -261,6 +266,8 @@ class OrchaRuntimeCore implements Orcha {
     this.#inferenceEnabled = inferenceEnabled;
     this.#cloudStorageEnabled =
       configuration.storage?.strategy === "cloud";
+    this.#sqliteStorageEnabled =
+      configuration.storage?.strategy === "sqlite";
     this.#agents = agents;
     setOrchaRuntimeContext(this.#client as OrchaClient, {
       projectRoot,
@@ -347,6 +354,7 @@ class OrchaRuntimeCore implements Orcha {
       this.#bundle = undefined;
       this.#inferenceEnabled = false;
       this.#cloudStorageEnabled = false;
+      this.#sqliteStorageEnabled = false;
       if (failure) throw failure.reason;
     })();
     this.#closing = close;
@@ -374,6 +382,10 @@ class OrchaRuntimeCore implements Orcha {
 
   isCloudStorageEnabled(): boolean {
     return this.#cloudStorageEnabled;
+  }
+
+  isSqliteStorageEnabled(): boolean {
+    return this.#sqliteStorageEnabled;
   }
 
   agent(name: string): AgentRuntime | undefined {

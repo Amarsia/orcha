@@ -58,13 +58,17 @@ export async function executeLocalAction(options: {
   }
 
   if (process.env.ORCHA_INCLUDE_SANDBOX !== "0") {
-    const { executeSandboxedAction } = await loadSandboxRuntime();
-    return executeSandboxedAction(
-      options.action,
-      options.parameters,
-      context,
-      options.configuration.sandbox,
-    );
+    try {
+      const { executeSandboxedAction } = await loadSandboxRuntime();
+      return await executeSandboxedAction(
+        options.action,
+        options.parameters,
+        context,
+        options.configuration.sandbox,
+      );
+    } catch (error) {
+      throw wrapMissingSandboxDependency(error);
+    }
   }
 
   throw new Error(
@@ -72,24 +76,24 @@ export async function executeLocalAction(options: {
   );
 }
 
-async function loadSandboxRuntime(): Promise<
-  SandboxRuntime
-> {
+async function loadSandboxRuntime(): Promise<SandboxRuntime> {
   try {
     return await loadConfiguredSandboxRuntime();
   } catch (error) {
-    if (
-      error instanceof Error &&
-      (error.message.includes("quickjs-emscripten-core") ||
-        error.message.includes(
-          "@jitl/quickjs-singlefile-cjs-release-sync",
-        ))
-    ) {
-      throw new Error(
-        'Sandboxed actions require the optional "quickjs-emscripten-core" and "@jitl/quickjs-singlefile-cjs-release-sync" packages. Install both in the application that selects the sandbox runtime.',
-        { cause: error },
-      );
-    }
-    throw error;
+    throw wrapMissingSandboxDependency(error);
   }
+}
+
+function wrapMissingSandboxDependency(error: unknown): unknown {
+  if (
+    error instanceof Error &&
+    (error.message.includes("quickjs-emscripten-core") ||
+      error.message.includes("@jitl/quickjs-singlefile-cjs-release-sync"))
+  ) {
+    return new Error(
+      'Sandboxed actions require the optional "quickjs-emscripten-core" and "@jitl/quickjs-singlefile-cjs-release-sync" packages. Install both in the application that selects the sandbox runtime.',
+      { cause: error },
+    );
+  }
+  return error;
 }

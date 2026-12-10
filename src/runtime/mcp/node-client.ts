@@ -1,8 +1,4 @@
-import { Client } from "@modelcontextprotocol/sdk/client";
-import {
-  getDefaultEnvironment,
-  StdioClientTransport,
-} from "@modelcontextprotocol/sdk/client/stdio.js";
+import { importOptionalModule } from "../optional-module.js";
 import type { CompiledMcpServerManifest } from "../../types.js";
 import type {
   McpClientConnection,
@@ -25,6 +21,18 @@ export async function createNodeMcpClient(
   if (server.transport === "streamable-http") {
     return createHttpMcpClient(server, credentials);
   }
+
+  const [{ Client }, { getDefaultEnvironment, StdioClientTransport }] =
+    await Promise.all([
+      importOptionalModule(
+        "@modelcontextprotocol/sdk/client",
+        () => import("@modelcontextprotocol/sdk/client"),
+      ),
+      importOptionalModule(
+        "@modelcontextprotocol/sdk/client/stdio.js",
+        () => import("@modelcontextprotocol/sdk/client/stdio.js"),
+      ),
+    ]);
 
   const client = new Client({
     name: "orchajs",

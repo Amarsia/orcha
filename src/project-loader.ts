@@ -9,6 +9,8 @@ import { orcha } from "./orcha.js";
 import {
   ensureCompiledMcpDependencies,
   ensureCompiledProviderDependencies,
+  ensureSandboxDependencies,
+  ensureSqliteDependencies,
 } from "./providers/dependencies.js";
 import { setRegistryCompiler } from "./runtime/compiler-hook.js";
 
@@ -63,14 +65,17 @@ export async function loadProject(projectRoot: string): Promise<void> {
         '"orcha/index.ts" must call orcha.init({ agents, ... }).',
       );
     }
+    const compiledBundle = orcha.getCompiledBundle();
     if (!orcha.isInferenceEnabled()) {
       await ensureCompiledProviderDependencies(
-        orcha.getCompiledBundle(),
+        compiledBundle,
         projectRoot,
       );
     }
-    await ensureCompiledMcpDependencies(
-      orcha.getCompiledBundle(),
+    await ensureCompiledMcpDependencies(compiledBundle, projectRoot);
+    await ensureSandboxDependencies(compiledBundle, projectRoot);
+    await ensureSqliteDependencies(
+      orcha.isSqliteStorageEnabled(),
       projectRoot,
     );
   } finally {

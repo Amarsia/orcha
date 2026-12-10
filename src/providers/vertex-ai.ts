@@ -1,4 +1,5 @@
-import { GoogleGenAI } from "@google/genai/node";
+import type { GoogleGenAI } from "@google/genai/node";
+import { importOptionalModule } from "../runtime/optional-module.js";
 import type {
   ProviderConfiguration,
   VertexAIProviderConfiguration,
@@ -15,6 +16,22 @@ import type {
 } from "./types.js";
 
 const vertexClientPool = new ClientPool<GoogleGenAI>({ maxEntries: 16 });
+let vertexSdkPromise:
+  | Promise<typeof import("@google/genai/node")>
+  | undefined;
+
+function loadVertexSdk(): Promise<typeof import("@google/genai/node")> {
+  if (!vertexSdkPromise) {
+    vertexSdkPromise = importOptionalModule(
+      "@google/genai/node",
+      () => import("@google/genai/node"),
+    ).catch((error) => {
+      vertexSdkPromise = undefined;
+      throw error;
+    });
+  }
+  return vertexSdkPromise;
+}
 
 export const vertexAIProvider: ProviderAdapter = {
   name: "vertexai",
@@ -37,11 +54,11 @@ function validateVertexConfiguration(
   }
   if (
     vertexConfiguration.credentials &&
-    (!vertexConfiguration.credentials.clientEmail.trim() ||
-      !vertexConfiguration.credentials.privateKey.trim())
+    (!vertexConfiguration.credentials.clientEmail?.trim() ||
+      !vertexConfiguration.credentials.privateKey?.trim())
   ) {
     throw new Error(
-      "Vertex AI service-account credentials require non-empty clientEmail and privateKey values.",
+      "Vertex AI service account credentials require both clientEmail and privateKey.",
     );
   }
   return vertexConfiguration;
@@ -52,7 +69,7 @@ async function generateVertexAI(
   request: ProviderRequest,
 ): Promise<ProviderResponse> {
   const vertexConfiguration = validateVertexConfiguration(configuration);
-  const client = getPooledVertexClient(vertexConfiguration);
+  const client = await getPooledVertexClient(vertexConfiguration);
   return generateGoogleContent(
     toGoogleContentClient(client),
     request,
@@ -60,9 +77,10 @@ async function generateVertexAI(
   );
 }
 
-function getPooledVertexClient(
+async function getPooledVertexClient(
   configuration: VertexAIProviderConfiguration,
-): GoogleGenAI {
+): Promise<GoogleGenAI> {
+  const { GoogleGenAI } = await loadVertexSdk();
   const cacheKey = JSON.stringify([
     configuration.project,
     configuration.location,
