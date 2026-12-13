@@ -66,6 +66,34 @@ export type ProviderInitConfigurations = {
       : string | ApiKeyProviderConfiguration;
 };
 
+export interface ContextManagementConfiguration {
+  /**
+   * Automatic context summarization & compaction mode (default `"auto"`).
+   * Set to `"disabled"` to disable automatic context window management.
+   */
+  summary?: "auto" | "disabled";
+  /**
+   * Override the target context token budget before compaction triggers
+   * (default `200000`, bounded by the active model's context window).
+   */
+  maxTokens?: number;
+}
+
+export interface ContextCompactOptions {
+  /** Optional focus instruction telling the compactor what to prioritize keeping. */
+  focus?: string;
+}
+
+export interface ContextCompactionResult {
+  sessionId: string;
+  compacted: boolean;
+  strategy?: "proactive_refs" | "prune" | "summarize" | "fallback";
+  tokensBefore: number;
+  tokensAfter: number;
+  bytesOffloaded: number;
+  compactionNumber: number;
+}
+
 export interface ProjectConfiguration {
   providers: ResolvedProviderConfigurations;
   actions?: LocalActionRuntimeConfiguration;
@@ -81,6 +109,7 @@ export interface ProjectConfiguration {
       | "cloud";
     directory?: string;
   };
+  context?: ContextManagementConfiguration;
 }
 
 export type McpRegistration = Record<string, string>;
@@ -175,6 +204,7 @@ export interface OrchaInitConfiguration {
   actions?: LocalActionRuntimeConfiguration;
   mcp?: ProjectConfiguration["mcp"];
   storage?: ProjectConfiguration["storage"];
+  context?: ContextManagementConfiguration;
   root?: string;
 }
 
@@ -276,6 +306,7 @@ export interface AgentConfiguration {
   outputType?: "text" | "json" | "image" | "audio";
   outputSchema?: Record<string, unknown>;
   subagents?: SubagentConfiguration;
+  context?: ContextManagementConfiguration;
 }
 
 export interface ActionConfiguration {
@@ -626,6 +657,7 @@ export type SessionEventType =
   | "run.failed"
   | "session.paused"
   | "session.resumed"
+  | "context.compacted"
   | "test.warning"
   | "test.completed";
 
@@ -806,6 +838,10 @@ export interface AgentRuntime {
     sessionId: string,
     update: SessionUpdate,
   ): Promise<SessionSnapshot>;
+  compact(
+    sessionId: string,
+    options?: ContextCompactOptions,
+  ): Promise<ContextCompactionResult>;
 }
 
 export interface AgentTestActionResponse {

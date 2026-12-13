@@ -49,12 +49,81 @@ export function formatSessionUri(key: string): string {
   return `${SESSION_URI_SCHEME}${key}`;
 }
 
+const MAX_HINT_RAW_LENGTH = 120;
+const MAX_HINT_SLUG_LENGTH = 48;
+
+function toHintSlug(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MAX_HINT_RAW_LENGTH ||
+    /[\r\n]/.test(trimmed) ||
+    trimmed.startsWith(SESSION_URI_SCHEME)
+  ) {
+    return undefined;
+  }
+  const slug = trimmed
+    .replace(/[^A-Za-z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, MAX_HINT_SLUG_LENGTH);
+  return slug || undefined;
+}
+
+/**
+ * Derives a short, human-readable slug from any tool/action's arguments without
+ * assuming domain-specific parameter names. Picks the first concise single-line
+ * string or number argument value (skipping long prose blobs, booleans, nested
+ * objects, and `session://` URIs) so arbitrary actions like
+ * `monkeydance({ style: "disco" })` or `getOrder({ orderNumber: 4821 })` get
+ * self-describing keys (`action:monkeydance:disco:1`, `action:getOrder:4821:1`).
+ */
+export function extractActionTargetHint(args: unknown): string | undefined {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return undefined;
+  }
+  const entries = Object.entries(args as Record<string, unknown>);
+  // Prefer a short string value first (usually the most descriptive label),
+  // then fall back to a finite number value (e.g. `{ orderId: 4821 }`).
+  for (const [, value] of entries) {
+    if (typeof value === "string") {
+      const slug = toHintSlug(value);
+      if (slug) {
+        return slug;
+      }
+    }
+  }
+  for (const [, value] of entries) {
+    if (typeof value === "number") {
+      const slug = toHintSlug(value);
+      if (slug) {
+        return slug;
+      }
+    }
+  }
+  return undefined;
+}
+
 export function buildActionOutputStorageKey(
   actionName: string,
   ordinalOrCallId: number | string,
+  targetArgsOrHint?: unknown,
 ): string {
+  const targetSlug =
+    typeof targetArgsOrHint === "string"
+      ? sanitizeStorageKeySegment(targetArgsOrHint).slice(0, 48)
+      : extractActionTargetHint(targetArgsOrHint);
+  const safeName = sanitizeStorageKeySegment(actionName);
+  const safeOrdinal = sanitizeStorageKeySegment(String(ordinalOrCallId));
   return assertValidSessionDataKey(
-    `action:${sanitizeStorageKeySegment(actionName)}:${sanitizeStorageKeySegment(String(ordinalOrCallId))}`,
+    targetSlug
+      ? `action:${safeName}:${targetSlug}:${safeOrdinal}`
+      : `action:${safeName}:${safeOrdinal}`,
   );
 }
 

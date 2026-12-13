@@ -335,6 +335,27 @@ function compileAgent(
       { integer: true, minimum: 1 },
     );
     if (
+      configuration.context !== undefined &&
+      (!configuration.context ||
+        typeof configuration.context !== "object" ||
+        Array.isArray(configuration.context))
+    ) {
+      throw new Error(`Agent "${name}" context must be an object.`);
+    }
+    if (
+      configuration.context?.summary !== undefined &&
+      configuration.context.summary !== "auto" &&
+      configuration.context.summary !== "disabled"
+    ) {
+      throw new Error(
+        `Agent "${name}" context.summary must be "auto" or "disabled".`,
+      );
+    }
+    validateNumber(name, "context.maxTokens", configuration.context?.maxTokens, {
+      integer: true,
+      minimum: 4096,
+    });
+    if (
       configuration.outputType &&
       !["text", "json", "image", "audio"].includes(configuration.outputType)
     ) {
@@ -407,6 +428,9 @@ function compileAgent(
       subagentPolicy: configuration.subagents
         ? Object.freeze({ ...configuration.subagents })
         : undefined,
+      ...(configuration.context
+        ? { context: Object.freeze({ ...configuration.context }) }
+        : {}),
       subagents: Object.freeze({}),
     });
 }
