@@ -29,6 +29,8 @@ import type {
   CompiledActionManifest,
   CompiledAgentManifest,
   CompiledEvaluationManifest,
+  ContextCompactOptions,
+  ContextCompactionResult,
   EvaluationMetricResult,
   EvaluationResult,
   Execution,
@@ -56,10 +58,25 @@ import type {
   Usage,
 } from "../types.js";
 import {
-  messagesFromEvents,
   normalizePersistedToolResults,
   SessionEventWriter,
 } from "./session-events.js";
+import {
+  buildContextMessages,
+  compactSessionManually,
+  CTX_ACTION_KEY_PREFIX,
+  executeSessionHistorySearch,
+  hasSummarizedContext,
+  isContextOverflowError,
+  latestCompactionEvent,
+  prepareContextForModelCall,
+  prepareContextForRun,
+  recoverFromContextOverflow,
+  resolveContextConfig,
+  SESSION_HISTORY_SEARCH_TOOL_NAME,
+  sessionHistorySearchToolDefinition,
+} from "../context/index.js";
+import type { ContextRuntimeDependencies } from "../context/index.js";
 import {
   isStructuredOutputError,
   validateStructuredValue,
@@ -847,6 +864,71 @@ export class RuntimeAgent implements AgentRuntime {
     });
   }
 
+  async compact(
+    sessionId: string,
+    options?: ContextCompactOptions,
+  ): Promise<ContextCompactionResult> {
+    return this.#withSessionMutationLock(sessionId, async () => {
+      const events = await this.#readSession(sessionId);
+      this.#assertOwnedSession(sessionId, events);
+      const writer = new SessionEventWriter(sessionId, events);
+      const rootSessionId =
+        sessionLineage(events)?.rootSessionId ?? sessionId;
+      const dataHandle = createScopedSessionDataHandle(
+        createSessionDataHandle(this.#dataStore, sessionId),
+        rootSessionId !== sessionId
+          ? createSessionDataHandle(this.#dataStore, rootSessionId)
+          : undefined,
+      );
+      const systemPrompt = buildSystemPrompt(
+        this.#manifest,
+        events,
+        sessionVariables(events),
+        [],
+        [],
+        false,
+      );
+      const deps = this.#buildContextDeps(
+        sessionId,
+        writer,
+        dataHandle,
+        systemPrompt,
+      );
+      return compactSessionManually(events, deps, options);
+    });
+  }
+
+  #buildContextDeps(
+    sessionId: string,
+    writer: SessionEventWriter,
+    dataHandle: SessionDataHandle,
+    systemPrompt: string,
+    signal?: AbortSignal,
+    tools?: readonly ProviderToolDefinition[],
+  ): ContextRuntimeDependencies {
+    return {
+      sessionId,
+      agentKey: this.#agentKey,
+      providerName: this.#manifest.provider,
+      providerConfiguration:
+        this.#configuration.providers[this.#manifest.provider],
+      model: this.#manifest.model,
+      region: this.#manifest.region,
+      maxOutputTokens: this.#manifest.maxTokens,
+      systemPrompt,
+      tools,
+      config: resolveContextConfig(
+        this.#configuration.context,
+        this.#manifest.context,
+      ),
+      dataHandle,
+      writer,
+      appendEvents: (newEvents) => this.#store.append(sessionId, newEvents),
+      generateProviderResponse: this.#generateProviderResponse,
+      signal,
+    };
+  }
+
   #assertOwnedSession(
     sessionId: string,
     events: SessionEvent[],
@@ -1161,6 +1243,30 @@ export class RuntimeAgent implements AgentRuntime {
         hasStaticWorkflowTools,
       );
 
+      // Stage 0: proactively freeze bulky past-run tool outputs into SessionDataStore $refs
+      // before appending the new run so completed prefix runs stay compact & cache-stable.
+      if (!createSession && sessionEvents.length > 0) {
+        const preRunSystemPrompt = buildSystemPrompt(
+          this.#manifest,
+          sessionEvents,
+          variables,
+          [],
+          [],
+          hasStaticWorkflowTools,
+        );
+        const preRunPrep = await prepareContextForRun(
+          sessionEvents,
+          writer.run,
+          this.#buildContextDeps(
+            sessionId,
+            writer,
+            dataHandle,
+            preRunSystemPrompt,
+          ),
+        );
+        sessionEvents = preRunPrep.events;
+      }
+
       const runEvents = [
         writer.create("run.started", {
           status: "running",
@@ -1180,7 +1286,7 @@ export class RuntimeAgent implements AgentRuntime {
       await this.#store.append(sessionId, runEvents);
 
       const messages: ProviderMessage[] = [
-        ...messagesFromEvents(sessionEvents),
+        ...buildContextMessages(sessionEvents),
         { role: "user", content: preparedContent },
       ];
       return this.#continue(
@@ -1314,16 +1420,21 @@ export class RuntimeAgent implements AgentRuntime {
             if (base.isError) {
               return base;
             }
-            const callName =
-              pending.calls.find((call) => call.callId === result.callId)
-                ?.name ?? "client_action";
+            const pendingCall = pending.calls.find(
+              (call) => call.callId === result.callId,
+            );
+            const callName = pendingCall?.name ?? "client_action";
             const ordinal = resolveActionCallOrdinal(
               events,
               callName,
               result.callId,
             );
             const tiered = await applyTieredPayloadStorage(
-              buildActionOutputStorageKey(callName, ordinal),
+              buildActionOutputStorageKey(
+                callName,
+                ordinal,
+                pendingCall?.arguments,
+              ),
               base.output,
               dataHandle,
             );
@@ -1356,7 +1467,7 @@ export class RuntimeAgent implements AgentRuntime {
       return this.#continue(
         sessionId,
         writer,
-        messagesFromEvents(updatedEvents, pending.run),
+        buildContextMessages(updatedEvents, pending.run),
         pending.capabilities,
         updatedEvents,
         sessionVariables(events),
@@ -1389,6 +1500,7 @@ export class RuntimeAgent implements AgentRuntime {
       );
     })(),
     finalRefRetries = 0,
+    overflowRecovered = false,
   ): Promise<RunResult> {
     try {
       const controlResult = await this.#applyRequestedControl(
@@ -1427,14 +1539,21 @@ export class RuntimeAgent implements AgentRuntime {
       const storedEntries = (await dataHandle.list()).filter(
         (entry) =>
           !entry.key.startsWith("parsed_file:") &&
-          !entry.key.startsWith("file_blob:"),
+          !entry.key.startsWith("file_blob:") &&
+          !entry.key.startsWith(CTX_ACTION_KEY_PREFIX),
       );
+      const latestCompaction = latestCompactionEvent(previousEvents);
+      const hasArchivedContextRefs = Boolean(
+        latestCompaction &&
+          Object.keys(latestCompaction.data.stubbedToolCalls).length > 0,
+      );
+      const historySearchEnabled = hasSummarizedContext(previousEvents);
       const hasWorkflowTools =
         availableToolNames.length > 0 ||
         mcpTools.length > 0 ||
         Object.keys(this.#subagents).length > 0;
       const sessionStorageEnabled =
-        hasWorkflowTools || storedEntries.length > 0;
+        hasWorkflowTools || storedEntries.length > 0 || hasArchivedContextRefs;
 
       assertUniqueProviderToolNames(
         Object.keys(this.#manifest.actions ?? {}),
@@ -1488,12 +1607,54 @@ export class RuntimeAgent implements AgentRuntime {
       if (sessionStorageEnabled) {
         providerTools.push(...sessionStorageToolDefinitions());
       }
+      if (historySearchEnabled) {
+        providerTools.push(sessionHistorySearchToolDefinition());
+      }
       const providerOutputSchema =
         sessionStorageEnabled &&
         this.#manifest.outputType === "json" &&
         this.#manifest.outputSchema
           ? withSessionRefSchema(this.#manifest.outputSchema)
           : this.#manifest.outputSchema;
+      const systemPrompt = buildSystemPrompt(
+        this.#manifest,
+        previousEvents,
+        variables,
+        availableToolNames,
+        mcpTools,
+        sessionStorageEnabled,
+      );
+      const contextDeps = this.#buildContextDeps(
+        sessionId,
+        writer,
+        dataHandle,
+        systemPrompt,
+        signal,
+        providerTools,
+      );
+      const preCallContext = await prepareContextForModelCall(
+        previousEvents,
+        messages,
+        writer.run,
+        contextDeps,
+      );
+      if (preCallContext.compacted) {
+        previousEvents = preCallContext.events;
+        messages = preCallContext.messages;
+        if (
+          !historySearchEnabled &&
+          hasSummarizedContext(previousEvents)
+        ) {
+          providerTools.push(sessionHistorySearchToolDefinition());
+        }
+        if (
+          !sessionStorageEnabled &&
+          Object.keys(preCallContext.compaction?.stubbedToolCalls ?? {})
+            .length > 0
+        ) {
+          providerTools.push(...sessionStorageToolDefinitions());
+        }
+      }
       try {
         response = await withProviderConnectionRetry(
           () =>
@@ -1504,14 +1665,7 @@ export class RuntimeAgent implements AgentRuntime {
               reasoningLevel: this.#manifest.reasoningLevel,
               outputType: this.#manifest.outputType,
               outputSchema: providerOutputSchema,
-              systemPrompt: buildSystemPrompt(
-                this.#manifest,
-                previousEvents,
-                variables,
-                availableToolNames,
-                mcpTools,
-                sessionStorageEnabled,
-              ),
+              systemPrompt,
               sessionWorkspaceIndex: sessionStorageEnabled
                 ? buildSessionStorageIndexMessage(storedEntries)
                 : undefined,
@@ -1633,6 +1787,30 @@ export class RuntimeAgent implements AgentRuntime {
             details,
           });
         }
+        if (!overflowRecovered && isContextOverflowError(error)) {
+          const recovered = await recoverFromContextOverflow(
+            previousEvents,
+            messages,
+            writer.run,
+            contextDeps,
+          );
+          if (recovered.compacted) {
+            return this.#continue(
+              sessionId,
+              writer,
+              recovered.messages,
+              capabilities,
+              recovered.events,
+              variables,
+              toolRound,
+              publishOutput,
+              publishSnapshot,
+              dataHandle,
+              finalRefRetries,
+              true,
+            );
+          }
+        }
         if (isOrchaError(error)) {
           throw error;
         }
@@ -1737,18 +1915,30 @@ export class RuntimeAgent implements AgentRuntime {
       }
 
       if (response.toolCalls.length > 0) {
+        const effectiveStorageEnabled =
+          sessionStorageEnabled ||
+          providerTools.some((tool) => SESSION_STORAGE_TOOL_NAMES.has(tool.name));
+        const effectiveHistorySearchEnabled =
+          historySearchEnabled ||
+          providerTools.some(
+            (tool) => tool.name === SESSION_HISTORY_SEARCH_TOOL_NAME,
+          );
         const { validCalls, unknownResults } = this.#partitionToolCalls(
           response,
           capabilities,
           mcpTools,
-          sessionStorageEnabled,
+          effectiveStorageEnabled,
           providerTools.map((tool) => tool.name),
+          effectiveHistorySearchEnabled,
         );
         const skillCalls = validCalls.filter(
           (call) => call.name === LOAD_SKILL_TOOL_NAME,
         );
         const storageCalls = validCalls.filter((call) =>
           SESSION_STORAGE_TOOL_NAMES.has(call.name),
+        );
+        const historySearchCalls = validCalls.filter(
+          (call) => call.name === SESSION_HISTORY_SEARCH_TOOL_NAME,
         );
         const localCalls = validCalls.filter(
           (call) =>
@@ -1785,6 +1975,23 @@ export class RuntimeAgent implements AgentRuntime {
             output: res.output,
             ...(res.isError ? { isError: true } : {}),
           });
+        }
+        const historySearchResults: ProviderToolResult[] = [];
+        if (historySearchCalls.length > 0) {
+          const summaryCutoff =
+            latestCompactionEvent(previousEvents)?.data.summaryThroughSequence;
+          for (const call of historySearchCalls) {
+            const res = executeSessionHistorySearch(
+              previousEvents,
+              call.arguments,
+              summaryCutoff && summaryCutoff > 0 ? summaryCutoff : undefined,
+            );
+            historySearchResults.push({
+              callId: call.callId,
+              output: res.output,
+              ...(res.isError ? { isError: true } : {}),
+            });
+          }
         }
 
         const clientCalls: ClientToolCall[] = [];
@@ -1844,6 +2051,7 @@ export class RuntimeAgent implements AgentRuntime {
         const combinedLocalResults = [
           ...unknownResults,
           ...storageResults,
+          ...historySearchResults,
           ...clientHydrationErrors,
           ...skillExecution.results,
           ...localExecution.results,
@@ -2332,6 +2540,7 @@ export class RuntimeAgent implements AgentRuntime {
               action.name,
               call.callId,
             ),
+            call.arguments,
           ),
           existing.data.output ?? null,
           dataHandle,
@@ -2434,6 +2643,7 @@ export class RuntimeAgent implements AgentRuntime {
               action.name,
               call.callId,
             ),
+            call.arguments,
           ),
           output ?? null,
           dataHandle,
@@ -2510,6 +2720,7 @@ export class RuntimeAgent implements AgentRuntime {
               call.name,
               call.callId,
             ),
+            call.arguments,
           ),
           existing.data.output ?? null,
           dataHandle,
@@ -2632,6 +2843,7 @@ export class RuntimeAgent implements AgentRuntime {
               call.name,
               call.callId,
             ),
+            call.arguments,
           ),
           output ?? null,
           dataHandle,
@@ -3129,6 +3341,7 @@ export class RuntimeAgent implements AgentRuntime {
     mcpTools: AvailableMcpTool[],
     sessionStorageEnabled = false,
     availableToolNames: string[] = [],
+    historySearchEnabled = false,
   ): {
     validCalls: ProviderResponse["toolCalls"];
     unknownResults: ProviderToolResult[];
@@ -3144,6 +3357,8 @@ export class RuntimeAgent implements AgentRuntime {
       const isValid =
         (call.name === LOAD_SKILL_TOOL_NAME && hasSkills) ||
         (sessionStorageEnabled && SESSION_STORAGE_TOOL_NAMES.has(call.name)) ||
+        (historySearchEnabled &&
+          call.name === SESSION_HISTORY_SEARCH_TOOL_NAME) ||
         (SUBAGENT_TOOL_NAMES.has(call.name) && hasSubagents) ||
         mcpToolNames.has(call.name) ||
         Boolean(
@@ -4333,6 +4548,17 @@ function buildSessionEventRefFallback(
   const actionOrdinals = new Map<string, Map<string, number>>();
   const subagentOrdinals = new Map<string, Map<string, number>>();
 
+  const actionArguments = new Map<string, unknown>();
+  for (const event of events) {
+    if (event.type === "action.requested") {
+      const callId =
+        typeof event.data.callId === "string" ? event.data.callId : "";
+      if (callId && event.data.arguments !== undefined) {
+        actionArguments.set(callId, event.data.arguments);
+      }
+    }
+  }
+
   for (const event of events) {
     if (event.type === "action.completed") {
       const name = typeof event.data.name === "string" ? event.data.name : "";
@@ -4348,6 +4574,13 @@ function buildSessionEventRefFallback(
           map.set(callId, map.size + 1);
         }
         const ordinal = map.get(callId)!;
+        const callArgs = actionArguments.get(callId);
+        if (callArgs !== undefined) {
+          index.set(
+            buildActionOutputStorageKey(name, ordinal, callArgs),
+            event.data.output,
+          );
+        }
         index.set(buildActionOutputStorageKey(name, ordinal), event.data.output);
         index.set(buildActionOutputStorageKey(name, callId), event.data.output);
       }

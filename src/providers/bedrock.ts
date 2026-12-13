@@ -241,11 +241,18 @@ async function buildConverseInput(
     system.push({ cachePoint: { type: "default" } });
   }
 
-  const baseMessages = await toBedrockMessages(
+  const rawBaseMessages = await toBedrockMessages(
     request.messages,
     signal,
     request.parsedFileContext,
   );
+  // AWS Bedrock Converse rejects `toolUse` / `toolResult` blocks when `toolConfig`
+  // is omitted (`request.tools.length === 0`). Degrade historical tool blocks to
+  // plain text blocks so multi-chunk compaction and tool-less follow-ups work cleanly.
+  const baseMessages =
+    request.tools.length === 0
+      ? stripBedrockToolBlocks(rawBaseMessages)
+      : rawBaseMessages;
   const cachedMessages = useCachePoints
     ? withBedrockMessageCachePoints(baseMessages)
     : baseMessages;
@@ -403,6 +410,44 @@ function validateConfiguration(
     );
   }
   return configuration;
+}
+
+function stripBedrockToolBlocks(messages: Message[]): Message[] {
+  return messages.map((message) => {
+    const content = message.content ?? [];
+    const hasToolBlock = content.some(
+      (block) => "toolUse" in block || "toolResult" in block,
+    );
+    if (!hasToolBlock) {
+      return message;
+    }
+    const nextContent: ContentBlock[] = content.map((block) => {
+      if ("toolUse" in block && block.toolUse) {
+        const name = block.toolUse.name ?? "tool";
+        const args = JSON.stringify(block.toolUse.input ?? {});
+        return { text: `[Tool call: ${name}(${args})]` };
+      }
+      if ("toolResult" in block && block.toolResult) {
+        const resultParts = (block.toolResult.content ?? []).map((item) => {
+          if ("text" in item && typeof item.text === "string") {
+            return item.text;
+          }
+          if ("json" in item) {
+            return JSON.stringify(item.json);
+          }
+          return "";
+        });
+        const statusPrefix =
+          block.toolResult.status === "error" ? "[Tool error] " : "[Tool result] ";
+        return { text: `${statusPrefix}${resultParts.filter(Boolean).join("\n")}` };
+      }
+      return block;
+    });
+    return {
+      ...message,
+      content: nextContent,
+    };
+  });
 }
 
 function systemPrompt(request: ProviderRequest): string {

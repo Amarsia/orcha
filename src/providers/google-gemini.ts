@@ -276,7 +276,10 @@ export async function generateGoogleContent(
   if (request.sessionWorkspaceIndex) {
     const last = googleContents[googleContents.length - 1];
     if (last && last.role === "user" && Array.isArray(last.parts)) {
-      last.parts = [...last.parts, { text: request.sessionWorkspaceIndex }];
+      googleContents[googleContents.length - 1] = {
+        ...last,
+        parts: [...last.parts, { text: request.sessionWorkspaceIndex }],
+      };
     } else {
       googleContents.push({
         role: "user",

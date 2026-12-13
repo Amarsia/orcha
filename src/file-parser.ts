@@ -604,13 +604,14 @@ export async function parseAndCacheLocalDocument(
     return memoryCached;
   }
 
+  const parsedFileDataKey = buildParsedFileDataKey(fileName, storageHash);
+
   // 1. Check SessionDataStore (SQLite, IndexedDB, React Native, Cloud, Memory).
   if (sessionId && storageContext?.dataStore && !useNodeDisk) {
-    const dataKey = `parsed_file:${storageHash}`;
     const stored = await loadParsedDocumentFromSessionStore(
       storageContext.dataStore,
       sessionId,
-      dataKey,
+      parsedFileDataKey,
     );
     if (stored) {
       setParsedDocumentCache(cacheKey, stored);
@@ -644,7 +645,7 @@ export async function parseAndCacheLocalDocument(
 
   // 4. Persist session-linked artifact cleanly.
   if (sessionId && storageContext?.dataStore && !useNodeDisk) {
-    const dataKey = `parsed_file:${storageHash}`;
+    const dataKey = parsedFileDataKey;
     const ref = `session://${sessionId}/${dataKey}`;
     const images: ExtractedDocumentImage[] = parsed.rawImages.map((raw, i) => {
       const base64 = bytesToBase64(raw.bytes);
@@ -755,6 +756,29 @@ async function parseRawDocumentBytes(
   return parsePptx(bytes, fileName);
 }
 
+function buildParsedFileDataKey(fileName: string, storageHash: string): string {
+  const slug = sanitizeStorageFileSlug(fileName);
+  const shortHash = storageHash.slice(0, 12);
+  return slug ? `parsed_file:${slug}_${shortHash}` : `parsed_file:${storageHash}`;
+}
+
+function buildFileBlobDataKey(
+  fileName: string | undefined,
+  hash: string,
+): string {
+  const slug = fileName ? sanitizeStorageFileSlug(fileName) : "";
+  const shortHash = hash.slice(0, 12);
+  return slug ? `file_blob:${slug}_${shortHash}` : `file_blob:${hash}`;
+}
+
+function sanitizeStorageFileSlug(fileName: string): string {
+  return fileName
+    .replace(/^.*[\\/]/, "")
+    .replace(/[^A-Za-z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48);
+}
+
 async function loadOrHydrateInlineBinary(
   content: LocalFileContent,
   storageContext?: ParsedFileStorageContext,
@@ -765,7 +789,7 @@ async function loadOrHydrateInlineBinary(
   fileName: string;
 }> {
   const hash = extractInlineBlobHash(content.filePath);
-  const blobKey = `file_blob:${hash}`;
+  const blobKey = buildFileBlobDataKey(portableBasename(content.filePath), hash);
   const inMem = getInlineFileBlob(content.filePath);
   if (inMem) {
     if (storageContext?.sessionId && storageContext.dataStore) {

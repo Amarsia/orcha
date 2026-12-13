@@ -86,7 +86,17 @@ async function generateAnthropic(
     request.messages,
     request.parsedFileContext,
   );
+  // Place an explicit cache breakpoint on the last stable message block BEFORE
+  // appending the ephemeral `sessionWorkspaceIndex` tail. Otherwise Anthropic's
+  // top-level auto-cache puts the breakpoint AFTER `sessionWorkspaceIndex`,
+  // which moves to a newer message on the next turn and busts 100% of the
+  // cross-turn prompt cache.
+  let usedExplicitMessageCacheControl = false;
   if (request.sessionWorkspaceIndex) {
+    if (useAutoCache) {
+      usedExplicitMessageCacheControl =
+        applyAnthropicLastBlockCacheControl(anthropicMessages);
+    }
     const last = anthropicMessages[anthropicMessages.length - 1];
     if (last && last.role === "user") {
       if (Array.isArray(last.content)) {
@@ -112,8 +122,13 @@ async function generateAnthropic(
     max_tokens: reasoning.maxTokens,
     system: systemPrompt,
     messages: anthropicMessages,
-    ...(useAutoCache ? { cache_control: { type: "ephemeral" } } : {}),
-    ...(request.publishOutput ? { stream: true } : {}),
+    ...(useAutoCache && !usedExplicitMessageCacheControl
+      ? { cache_control: { type: "ephemeral" } }
+      : {}),
+    // Always stream on Anthropic (matching Bedrock and Gemini) so large default
+    // max_tokens values (e.g. 64k) never trigger Anthropic's 10-minute
+    // non-streaming HTTP 400 rejection.
+    stream: true,
   };
   const tools = request.tools.map((tool) => ({
     name: tool.name,
@@ -155,12 +170,12 @@ async function generateAnthropic(
       if (
         useAutoCache &&
         response.status === 400 &&
-        /cache_control|extra inputs|unknown field|unrecognized/i.test(
-          httpError.message,
-        )
+        /extra inputs|unknown field|unrecognized/i.test(httpError.message) &&
+        /cache_control/i.test(httpError.message)
       ) {
         unsupportedAnthropicAutoCacheKeys.add(cacheModelKey);
         delete requestBody.cache_control;
+        stripAnthropicMessageCacheControl(anthropicMessages);
         timeout.reset("request");
         response = await fetch(endpoint, {
           method: "POST",
@@ -323,8 +338,21 @@ async function readAnthropicStream(
   for (const [index, input] of partialToolInputs) {
     const block = body.content?.[index];
     if (block?.type === "tool_use") {
-      block.input = input ? parseToolInput(input, block.name) : {};
+      if (body.stop_reason === "max_tokens") {
+        try {
+          block.input = input ? parseToolInput(input, block.name) : {};
+        } catch {
+          // Truncated tool call arguments due to max_tokens; drop the incomplete
+          // block so normalizeStopReason reports "max_tokens" cleanly (matching openai.ts).
+          body.content![index] = undefined as unknown as AnthropicContentBlock;
+        }
+      } else {
+        block.input = input ? parseToolInput(input, block.name) : {};
+      }
     }
+  }
+  if (body.content) {
+    body.content = body.content.filter(Boolean);
   }
   return body;
 }
@@ -475,7 +503,15 @@ async function toAnthropicMessages(
     messages.map(async (message) => {
       const cached = anthropicMessageCache.get(message);
       if (cached) {
-        return cached;
+        // Always return a shallow copy so per-request mutations (cache_control
+        // breakpoints or ephemeral sessionWorkspaceIndex tails) never leak into
+        // the WeakMap cache across steps or turns.
+        return {
+          role: cached.role,
+          content: Array.isArray(cached.content)
+            ? [...cached.content]
+            : cached.content,
+        };
       }
 
       let converted: { role: "user" | "assistant"; content: string | unknown[] };
@@ -555,7 +591,12 @@ async function toAnthropicMessages(
       }
 
       anthropicMessageCache.set(message, converted);
-      return converted;
+      return {
+        role: converted.role,
+        content: Array.isArray(converted.content)
+          ? [...converted.content]
+          : converted.content,
+      };
     }),
   );
 }
@@ -658,8 +699,89 @@ async function toAnthropicUserBlocks(
   );
 }
 
+function applyAnthropicLastBlockCacheControl(
+  messages: Array<{ role: "user" | "assistant"; content: unknown }>,
+): boolean {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (typeof msg.content === "string") {
+      if (!msg.content) {
+        continue;
+      }
+      msg.content = [
+        {
+          type: "text",
+          text: msg.content,
+          cache_control: { type: "ephemeral" },
+        },
+      ];
+      return true;
+    }
+    if (Array.isArray(msg.content) && msg.content.length > 0) {
+      for (let j = msg.content.length - 1; j >= 0; j -= 1) {
+        const block = msg.content[j];
+        if (!isRecord(block)) {
+          continue;
+        }
+        if (block.type === "text" && !block.text) {
+          continue;
+        }
+        if (block.type === "thinking" || block.type === "redacted_thinking") {
+          continue;
+        }
+        const next = [...msg.content];
+        next[j] = { ...block, cache_control: { type: "ephemeral" } };
+        msg.content = next;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function stripAnthropicMessageCacheControl(
+  messages: Array<{ role: "user" | "assistant"; content: unknown }>,
+): void {
+  for (const msg of messages) {
+    if (!Array.isArray(msg.content)) {
+      continue;
+    }
+    msg.content = msg.content.map((block) => {
+      if (isRecord(block) && "cache_control" in block) {
+        const copy = { ...block };
+        delete copy.cache_control;
+        return copy;
+      }
+      return block;
+    });
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getDefaultAnthropicMaxTokens(model: string): number {
+  const lower = model.toLowerCase();
+  if (/claude-3-5\b|claude-3\.5\b/.test(lower)) {
+    return 8_192;
+  }
+  if (/claude-3-(?:opus|sonnet|haiku)\b/.test(lower)) {
+    return 4_096;
+  }
+  if (/claude-opus-4-(?:0|1|2025)(?:\b|-)/.test(lower)) {
+    return 32_000;
+  }
+  return 64_000;
+}
+
+function usesLegacyBudgetThinking(model: string): boolean {
+  const lower = model.toLowerCase();
+  return (
+    /claude-3(?:[.-]|$)/.test(lower) ||
+    /claude-(?:opus|sonnet|haiku)-4-(?:0|1|5)(?:\b|-)/.test(lower) ||
+    /claude-(?:opus|sonnet|haiku)-4-2025/.test(lower)
+  );
 }
 
 function getReasoningConfiguration(request: ProviderRequest): {
@@ -667,11 +789,12 @@ function getReasoningConfiguration(request: ProviderRequest): {
   thinking?: Record<string, unknown>;
   outputConfig?: Record<string, unknown>;
 } {
-  const baseMaxTokens = request.maxTokens ?? 10_000;
+  const baseMaxTokens =
+    request.maxTokens ?? getDefaultAnthropicMaxTokens(request.model);
   if (!request.reasoningLevel) {
     return { maxTokens: baseMaxTokens };
   }
-  if (/claude-(?:opus|sonnet|haiku)-4-6\b|claude-4-6\b/i.test(request.model)) {
+  if (!usesLegacyBudgetThinking(request.model)) {
     return {
       maxTokens: baseMaxTokens,
       thinking: { type: "adaptive" },

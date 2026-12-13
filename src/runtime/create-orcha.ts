@@ -192,6 +192,7 @@ class OrchaRuntimeCore implements Orcha {
       },
       mcp: configuration.mcp,
       storage: configuration.storage,
+      ...(configuration.context ? { context: configuration.context } : {}),
     };
     if (inferenceEnabled) {
       for (const provider of compiledProviderNames(bundle)) {
