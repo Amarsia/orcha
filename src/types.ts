@@ -762,6 +762,10 @@ export interface SessionHistoryItem {
   callId?: string;
   childSessionId?: string;
   arguments?: Record<string, unknown>;
+  error?: {
+    code?: string;
+    message: string;
+  };
   durationMs?: number;
   usage?: Usage;
   metrics?: EvaluationMetricResult[];
