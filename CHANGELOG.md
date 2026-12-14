@@ -1,5 +1,11 @@
 # orchajs
 
+## 1.2.1
+
+### Patch Changes
+
+- [#175](https://github.com/Amarsia/orcha/pull/175) [`da44713`](https://github.com/Amarsia/orcha/commit/da44713cd0e36af261e252d936e523624e74b5d0) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Inherit the session's previous `clientCapabilities` by default when `agent.resume(sessionId, content)` omits `clientCapabilities`. Callers can still explicitly pass `clientCapabilities: []` (or a new capability list) to override them for a resumed run.
+
 ## 1.2.0
 
 ### Minor Changes
