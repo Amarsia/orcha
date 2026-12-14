@@ -1,5 +1,11 @@
 # orchajs
 
+## 1.2.3
+
+### Patch Changes
+
+- [#179](https://github.com/Amarsia/orcha/pull/179) [`4f5c7d7`](https://github.com/Amarsia/orcha/commit/4f5c7d7d97d61fe97f328bcf4b4883ae98530ef4) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Set up build tooling in the consuming app on first local dev and during `orchajs init`. Orcha records the tools it adds under `orchaManagedDependencies` and saves them as regular app dependencies so production-only installs can build. The tools stay out of `orchajs`'s install tree, and production builds report any missing tool without trying to install it.
+
 ## 1.2.2
 
 ### Patch Changes
