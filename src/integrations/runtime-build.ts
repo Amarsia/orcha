@@ -1,8 +1,7 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { loadBuildTool } from "../build-tooling.js";
 import { buildProject } from "../compiler/build-project.js";
-import { loadProjectEnvironment } from "../env.js";
-import { requireOptionalModule } from "../runtime/node-module-loader.js";
 
 export type RuntimeBuildTarget = "node" | "browser" | "react-native";
 
@@ -42,7 +41,6 @@ export function queueRuntimeBuild(
 ): Promise<void> {
   const state = getRuntimeBuildState();
   const build = state.buildQueue.then(async () => {
-    loadProjectEnvironment(projectRoot);
     await buildProject({ projectRoot, target });
   });
   state.buildQueue = build.catch(() => undefined);
@@ -58,22 +56,13 @@ export function watchRuntimeTargets(
   if (state.watchedTargets.has(key)) {
     return;
   }
-  let watchFn: typeof import("chokidar").watch;
-  try {
-    const chokidarModule = requireOptionalModule<typeof import("chokidar")>(
-      "chokidar",
-      [projectRoot],
-    );
-    watchFn = chokidarModule.watch;
-  } catch {
-    return;
-  }
-  state.watchedTargets.add(key);
+  const { watch } = loadBuildTool("chokidar", projectRoot);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const watcher = watchFn(resolve(projectRoot, "orcha"), {
+  const watcher = watch(resolve(projectRoot, "orcha"), {
     ignoreInitial: true,
     persistent: false,
   });
+  state.watchedTargets.add(key);
   watcher.on("all", () => {
     clearTimeout(timer);
     timer = setTimeout(() => {

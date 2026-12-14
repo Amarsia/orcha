@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { build as bundleEntry } from "esbuild";
+import { loadBuildTool, prepareBuildTooling } from "./build-tooling.js";
 import { compileRegistry } from "./compiler/compile.js";
 import { loadProjectEnvironment } from "./env.js";
 import { orcha } from "./orcha.js";
@@ -23,11 +23,13 @@ export async function loadProject(projectRoot: string): Promise<void> {
       "node",
     ),
   );
-  loadProjectEnvironment(projectRoot);
   const registryPath = resolve(projectRoot, "orcha/index.ts");
   if (!existsSync(registryPath)) {
     throw new Error('Missing "orcha/index.ts". Run "orchajs init" first.');
   }
+  await prepareBuildTooling(projectRoot);
+  const { build: bundleEntry } = loadBuildTool("esbuild", projectRoot);
+  loadProjectEnvironment(projectRoot);
   const temporaryDirectory = resolve(projectRoot, ".orcha/.cli");
   const bundlePath = resolve(
     temporaryDirectory,

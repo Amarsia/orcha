@@ -2,7 +2,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { build as bundleEntry } from "esbuild";
+import { loadBuildTool, prepareBuildTooling } from "../build-tooling.js";
 import { loadProjectEnvironment } from "../env.js";
 import { orcha } from "../orcha.js";
 import {
@@ -37,6 +37,12 @@ export async function buildProject(
   options: BuildProjectOptions = {},
 ): Promise<string> {
   const projectRoot = resolve(options.projectRoot ?? process.cwd());
+  const registryPath = resolve(projectRoot, "orcha/index.ts");
+  if (!existsSync(registryPath)) {
+    throw new Error('Missing "orcha/index.ts". Run "orchajs init" first.');
+  }
+  await prepareBuildTooling(projectRoot);
+  const { build: bundleEntry } = loadBuildTool("esbuild", projectRoot);
   loadProjectEnvironment(projectRoot);
   const target = options.target ?? "node";
   setRegistryCompiler((configuration, compilerProjectRoot) =>
@@ -47,11 +53,6 @@ export async function buildProject(
       target,
     ),
   );
-  const registryPath = resolve(projectRoot, "orcha/index.ts");
-  if (!existsSync(registryPath)) {
-    throw new Error('Missing "orcha/index.ts". Run "orchajs init" first.');
-  }
-
   const temporaryDirectory = resolve(projectRoot, ".orcha/.build");
   const registryBundlePath = resolve(temporaryDirectory, "registry.mjs");
   const productionEntryPath = resolve(

@@ -78,9 +78,25 @@ export function runPackageManager(
   } = {},
 ): Promise<number> {
   return new Promise((resolveProcess, reject) => {
-    const child = spawn(command, arguments_, {
+    const env = options.env ?? process.env;
+    const isWindowsShim =
+      process.platform === "win32" && /^(npm|pnpm|yarn)\.cmd$/.test(command);
+    let executable = command;
+    let args = arguments_;
+    if (isWindowsShim) {
+      // Only fixed shim names and package-manager tokens cross the shell boundary.
+      if (args.some((argument) => !/^[\w.@/+=~^-]+$/.test(argument))) {
+        reject(new Error("Unsupported argument for a Windows package-manager shim."));
+        return;
+      }
+      const invocation = [command, ...args].map((token) => `"${token}"`).join(" ");
+      executable = env.ComSpec || "cmd.exe";
+      args = ["/d", "/v:off", "/s", "/c", `"${invocation}"`];
+    }
+    const child = spawn(executable, args, {
       cwd: options.cwd ?? process.cwd(),
-      env: options.env ?? process.env,
+      env,
+      windowsVerbatimArguments: isWindowsShim,
       stdio: "inherit",
     });
     child.once("error", reject);
@@ -95,5 +111,5 @@ export function runPackageManager(
 }
 
 function executable(command: string): string {
-  return process.platform === "win32" ? `${command}.cmd` : command;
+  return process.platform === "win32" && command !== "bun" ? `${command}.cmd` : command;
 }

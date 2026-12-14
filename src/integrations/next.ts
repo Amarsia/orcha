@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { isLocalDevelopment, prepareBuildTooling } from "../build-tooling.js";
 import {
   generatedBundlePath,
   queueRuntimeBuild,
@@ -41,9 +42,13 @@ export async function withOrcha<T extends NextConfiguration>(
   options: OrchaNextOptions = {},
 ): Promise<T> {
   const projectRoot = resolve(options.projectRoot ?? process.cwd());
+  const watch = options.watch !== false && isLocalDevelopment(options.watch);
+  if (watch) {
+    await prepareBuildTooling(projectRoot, { watch, development: true });
+  }
   await queueRuntimeBuild(projectRoot, "browser");
   await queueRuntimeBuild(projectRoot, "node");
-  if (options.watch !== false && process.env.NODE_ENV !== "production") {
+  if (watch) {
     watchRuntimeTargets(projectRoot, ["browser", "node"]);
   }
   const existingWebpack = configuration.webpack;

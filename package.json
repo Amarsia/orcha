@@ -187,6 +187,7 @@
     "release": "changeset publish",
     "pack:check": "npm pack --dry-run && npm pack --dry-run --workspace=@orchajs/playground-ui",
     "size:check": "node scripts/check-package-size.mjs",
+    "verify:packed-install": "node scripts/verify-packed-install.mjs",
     "verify:production": "node scripts/verify-production-integration.mjs .playground .playground/dist/index.js",
     "prepublishOnly": "npm run build"
   },

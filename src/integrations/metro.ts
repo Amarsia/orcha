@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { isLocalDevelopment, prepareBuildTooling } from "../build-tooling.js";
 import {
   generatedBundlePath,
   queueRuntimeBuild,
@@ -31,8 +32,12 @@ export async function withOrchaMetro<T extends MetroConfiguration>(
   options: OrchaMetroOptions = {},
 ): Promise<T> {
   const projectRoot = resolve(options.projectRoot ?? process.cwd());
+  const watch = options.watch !== false && isLocalDevelopment(options.watch);
+  if (watch) {
+    await prepareBuildTooling(projectRoot, { watch, development: true });
+  }
   await queueRuntimeBuild(projectRoot, "react-native");
-  if (options.watch !== false && process.env.NODE_ENV !== "production") {
+  if (watch) {
     watchRuntimeTargets(projectRoot, ["react-native"]);
   }
   const existingResolver = configuration.resolver?.resolveRequest;
