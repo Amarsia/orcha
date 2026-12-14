@@ -3979,6 +3979,54 @@ test("pauses for a client action and resumes with durable tool results", async (
   }
 });
 
+test("resume inherits previous run clientCapabilities when omitted and allows explicit override", async () => {
+  const fixture = await createRuntimeFixture((_requests, callNumber) => ({
+    id: `msg_cap_${callNumber}`,
+    stop_reason: "end_turn",
+    content: [{ type: "text", text: `turn ${callNumber}` }],
+  }));
+
+  try {
+    const first = await fixture.client.testAgent.run({
+      content: "Start workflow",
+      clientCapabilities: ["request_invoice_approval"],
+    }).result;
+    assert.equal(first.status, "completed");
+    assert.ok(
+      (fixture.requests[0].tools ?? []).some(
+        (tool) => tool.name === "request_invoice_approval",
+      ),
+    );
+
+    // Follow-up resume omitting clientCapabilities inherits ["request_invoice_approval"]
+    const inherited = await fixture.client.testAgent.resume(
+      first.sessionId,
+      "Follow up without passing capabilities",
+    ).result;
+    assert.equal(inherited.status, "completed");
+    assert.ok(
+      (fixture.requests[1].tools ?? []).some(
+        (tool) => tool.name === "request_invoice_approval",
+      ),
+    );
+
+    // Explicitly passing clientCapabilities: [] clears them for that run
+    const cleared = await fixture.client.testAgent.resume(first.sessionId, {
+      content: "Follow up with capabilities disabled",
+      clientCapabilities: [],
+    }).result;
+    assert.equal(cleared.status, "completed");
+    assert.equal(
+      (fixture.requests[2].tools ?? []).some(
+        (tool) => tool.name === "request_invoice_approval",
+      ),
+      false,
+    );
+  } finally {
+    await fixture.dispose();
+  }
+});
+
 test("supports multimodal content, variables, and agent-scoped session reads", async () => {
   const fixture = await createRuntimeFixture(undefined, {
     systemPrompt: "Prepare work for {{CUSTOMER_NAME}}.",

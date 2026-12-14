@@ -1122,10 +1122,12 @@ export class RuntimeAgent implements AgentRuntime {
       }
     }
 
-    const capabilities = normalizeClientCapabilities(
-      input.clientCapabilities ?? [],
-    );
-    if (!capabilities) {
+    const hasExplicitCapabilities = input.clientCapabilities !== undefined;
+    const explicitCapabilities =
+      input.clientCapabilities !== undefined
+        ? normalizeClientCapabilities(input.clientCapabilities)
+        : [];
+    if (!explicitCapabilities) {
       return this.#recordRejectedRun(
         sessionId,
         "clientCapabilities must contain tool names or client tool definitions.",
@@ -1133,7 +1135,7 @@ export class RuntimeAgent implements AgentRuntime {
         lineage,
       );
     }
-    const unknownCapabilities = capabilities.filter(
+    const unknownCapabilities = explicitCapabilities.filter(
       (name) => !(this.#manifest.actions ?? {})[name],
     );
     if (unknownCapabilities.length > 0) {
@@ -1178,6 +1180,14 @@ export class RuntimeAgent implements AgentRuntime {
           previousEvents,
         );
       }
+
+      const capabilities = hasExplicitCapabilities
+        ? explicitCapabilities
+        : !createSession
+          ? latestRunClientCapabilities(previousEvents).filter((name) =>
+              Boolean((this.#manifest.actions ?? {})[name]),
+            )
+          : [];
 
       const writer = new SessionEventWriter(sessionId, previousEvents);
       const variables = createSession
@@ -4335,6 +4345,20 @@ function agentContentBlocksSchema(): Record<string, unknown> {
       ],
     },
   };
+}
+
+function latestRunClientCapabilities(events: SessionEvent[]): string[] {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event.type === "run.started") {
+      return Array.isArray(event.data.clientCapabilities)
+        ? event.data.clientCapabilities.filter(
+            (name): name is string => typeof name === "string",
+          )
+        : [];
+    }
+  }
+  return [];
 }
 
 function normalizeClientCapabilities(
