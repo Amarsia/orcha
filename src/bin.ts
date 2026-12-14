@@ -3,18 +3,14 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { prepareBuildTooling } from "./build-tooling.js";
 import {
   detectPackageManager,
   installCommand,
   runPackageManager,
 } from "./package-manager.js";
 
-const TOOLING_PACKAGES = [
-  "@orchajs/playground-ui@^0.2.5",
-  "esbuild@^0.25",
-  "chokidar@^4",
-  "dotenv@^16",
-] as const;
+const TOOLING_PACKAGES = ["@orchajs/playground-ui@^0.2.5"] as const;
 const BOOTSTRAP_ENV = "ORCHA_TOOLING_BOOTSTRAPPED";
 
 void run();
@@ -37,7 +33,7 @@ async function run(): Promise<void> {
     if (
       process.argv[2] === "playground" &&
       process.env[BOOTSTRAP_ENV] !== "1" &&
-      isMissingToolingError(error)
+      isMissingPlaygroundUiError(error)
     ) {
       await bootstrapPlayground();
       return;
@@ -109,6 +105,7 @@ async function installProjectDependencies(): Promise<void> {
     throw new Error("Failed to install orchajs in the current project.");
   }
 
+  await prepareBuildTooling(process.cwd(), { watch: true, setup: true });
   const toolingInstallation = installCommand(
     packageManager,
     TOOLING_PACKAGES,
@@ -125,17 +122,17 @@ async function installProjectDependencies(): Promise<void> {
   }
 }
 
-function isMissingToolingError(error: unknown): boolean {
+function isMissingPlaygroundUiError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return ["@orchajs/playground-ui", "esbuild", "chokidar", "dotenv"].some(
-    (name) =>
-    message.includes(`"${name}"`) || message.includes(`'${name}'`),
+  return (
+    message.includes('"@orchajs/playground-ui"') ||
+    message.includes("'@orchajs/playground-ui'")
   );
 }
 
 function reportError(error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
-  if (isMissingToolingError(error)) {
+  if (isMissingPlaygroundUiError(error)) {
     console.error(
       `Orcha development tooling is missing. Run "orchajs playground" to install the development-only playground dependencies automatically.`,
     );

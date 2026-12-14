@@ -41,7 +41,9 @@ Just like Next.js turns files into routes, **OrchaJS turns folders into durable 
 npx orchajs init
 ```
 
-This installs `orchajs` and its compiler tooling (`esbuild`, `chokidar`, `dotenv`, `@orchajs/playground-ui`), creates `orcha/index.ts`, scaffolds `orcha/exampleAgent/`, generates `AGENTS.md`, and updates `.gitignore`. Existing files are never overwritten.
+This installs `orchajs`, adds the build tools to your app's `dependencies`, and adds `@orchajs/playground-ui` as a development dependency. It creates `orcha/index.ts`, scaffolds `orcha/exampleAgent/`, generates `AGENTS.md`, and updates `.gitignore`. Existing agent files are never overwritten.
+
+If you set up the integration yourself, your first local dev run adds the required build tools to your app and lists them under `orchaManagedDependencies` in `package.json`. Commit `package.json` and your lockfile so deployment can install the same tools before building. Production builds don't install these tools for you.
 
 ### Or create a new project
 

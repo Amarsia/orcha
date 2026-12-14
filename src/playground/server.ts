@@ -10,7 +10,7 @@ import {
 import { extname, isAbsolute, relative, resolve } from "node:path";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { watch } from "chokidar";
+import { loadBuildTool, prepareBuildTooling } from "../build-tooling.js";
 import { orcha } from "../orcha.js";
 import type { OrchaClient } from "../orcha.js";
 import { loadProject } from "../project-loader.js";
@@ -46,6 +46,8 @@ export async function startPlayground(
   }
   const mutationToken = randomBytes(32).toString("base64url");
   const allowedHosts = playgroundHosts(host, port);
+  await prepareBuildTooling(projectRoot, { watch: true, development: true });
+  const { watch } = loadBuildTool("chokidar", projectRoot);
   await loadProject(projectRoot);
   const publicRoot = await buildPlaygroundAssets(projectRoot);
 

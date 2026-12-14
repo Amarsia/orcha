@@ -30,6 +30,8 @@ const forbiddenGraphFragments = [
   "/runtime/actions/sandbox.js",
   "/runtime/mcp/node-client.js",
   "/storage/node-sqlite.js",
+  "/node_modules/chokidar/",
+  "/node_modules/dotenv/",
   "/node_modules/esbuild/",
   "/node_modules/@esbuild/",
   "/node_modules/@aws-sdk/client-bedrock-runtime/",
@@ -62,6 +64,16 @@ test("package.json declares no peerDependencies so platforms never collide on in
     undefined,
     "orchajs must not declare peerDependenciesMeta when no peerDependencies exist",
   );
+});
+
+test("the base package does not install app build tools or React Native storage", async () => {
+  const manifest = JSON.parse(
+    await readFile(resolve(repositoryRoot, "package.json"), "utf8"),
+  );
+  const installed = { ...manifest.dependencies, ...manifest.optionalDependencies };
+  for (const name of ["esbuild", "dotenv", "chokidar", "@react-native-async-storage/async-storage"]) {
+    assert.ok(!(name in installed), `${name} belongs in the consuming app`);
+  }
 });
 
 test("emitted declaration files avoid inline type import/export specifiers for older TypeScript consumers", async () => {

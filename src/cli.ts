@@ -3,9 +3,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
-import { watch } from "chokidar";
+import { loadBuildTool, prepareBuildTooling } from "./build-tooling.js";
 import { buildProject } from "./compiler/build-project.js";
-import { loadProjectEnvironment } from "./env.js";
 import { initializeProject } from "./initialize-project.js";
 import { orcha } from "./orcha.js";
 import type { OrchaClient } from "./orcha.js";
@@ -77,7 +76,6 @@ switch (command) {
       projectRoot,
       parsed.values.get("--target"),
     );
-    loadProjectEnvironment(projectRoot);
     for (const target of targets) {
       const outputPath = await buildProject({ projectRoot, target });
       console.log(`Built ${relative(projectRoot, outputPath)}`);
@@ -102,7 +100,8 @@ async function watchProject(
   if (!existsSync(registryDirectory)) {
     throw new Error('Missing "orcha/". Run "orchajs init" first.');
   }
-  loadProjectEnvironment(projectRoot);
+  await prepareBuildTooling(projectRoot, { watch: true, development: true });
+  const { watch } = loadBuildTool("chokidar", projectRoot);
 
   let validating = false;
   let validateAgain = false;
