@@ -1,5 +1,11 @@
 # orchajs
 
+## 1.2.2
+
+### Patch Changes
+
+- [#177](https://github.com/Amarsia/orcha/pull/177) [`9ae3439`](https://github.com/Amarsia/orcha/commit/9ae3439248c76c075017826a2b30a5b2384061b8) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Include structured `error` details (`code`, `message`) and `callId` on projected action items in `SessionHistoryItem`, and use the error message in failed action summaries when present.
+
 ## 1.2.1
 
 ### Patch Changes
