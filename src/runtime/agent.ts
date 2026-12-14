@@ -5418,14 +5418,36 @@ function projectHistoryItems(events: SessionEvent[]): SessionHistoryItem[] {
       typeof event.data.name === "string"
     ) {
       const completed = event.type === "action.completed";
+      const errorRecord =
+        !completed && isRecord(event.data.error)
+          ? event.data.error
+          : undefined;
+      const errorMessage =
+        typeof errorRecord?.message === "string" && errorRecord.message.trim()
+          ? errorRecord.message.trim()
+          : undefined;
+      const errorCode =
+        typeof errorRecord?.code === "string" && errorRecord.code.trim()
+          ? errorRecord.code.trim()
+          : undefined;
       items.push({
         id: `action:${event.data.callId ?? event.sequence}`,
         type: "action",
+        callId:
+          typeof event.data.callId === "string" ? event.data.callId : undefined,
         name: event.data.name,
         status: completed ? "completed" : "failed",
         summary: completed
           ? `${event.data.name.replaceAll("_", " ")} completed.`
-          : `${event.data.name.replaceAll("_", " ")} failed.`,
+          : errorMessage ?? `${event.data.name.replaceAll("_", " ")} failed.`,
+        ...(errorMessage
+          ? {
+              error: {
+                ...(errorCode ? { code: errorCode } : {}),
+                message: errorMessage,
+              },
+            }
+          : {}),
         createdAt: event.timestamp,
         durationMs:
           typeof event.data.durationMs === "number"
