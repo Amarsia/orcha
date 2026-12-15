@@ -1,5 +1,11 @@
 # orchajs
 
+## 1.3.0
+
+### Minor Changes
+
+- [#183](https://github.com/Amarsia/orcha/pull/183) [`6880e4e`](https://github.com/Amarsia/orcha/commit/6880e4e124005a8cc61cc6a3931f447918ae4383) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Cloud storage now merges cloud and local session IDs for listings and restores missing local history on demand. Cloud writes continue in the background without delaying run results. On Vercel, `run()` and `resume()` automatically register the remaining session sync with `waitUntil()`. When a local file attachment disappears, inference continues with a text notice so the model can ask for the file again.
+
 ## 1.2.4
 
 ### Patch Changes
