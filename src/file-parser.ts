@@ -485,15 +485,14 @@ async function prepareAvailableFile(
   }
 
   // Binary attachment (image, pdf, audio, video).
-  const inline = isInlineBlobUri(content.filePath);
-  if (inline) {
+  const assertSupported = () =>
     assertProviderSupportsFileKind(provider, kind, fileName, content.mimeType);
-  }
-  const loaded = inline
-    ? await loadOrHydrateInlineBinary(content, storageContext)
-    : await readLocalFileContent(content);
-  if (!inline) {
-    assertProviderSupportsFileKind(provider, kind, fileName, content.mimeType);
+  let loaded;
+  if (isInlineBlobUri(content.filePath)) {
+    assertSupported();
+    loaded = await loadOrHydrateInlineBinary(content, storageContext);
+  } else {
+    loaded = await readLocalFileContent(content, assertSupported);
   }
   return {
     mode: "binary",
