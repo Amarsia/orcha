@@ -1,5 +1,11 @@
 # orchajs
 
+## 1.2.4
+
+### Patch Changes
+
+- [#181](https://github.com/Amarsia/orcha/pull/181) [`79db528`](https://github.com/Amarsia/orcha/commit/79db52846eb75454e65975711dc69e7bfd1bf998) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Include `.orcha/dist/manifest.json` in Next.js Node server traces when using `withOrcha()`, so traced deployments and standalone output can initialize Orcha without the source registry. Existing file-tracing rules are preserved.
+
 ## 1.2.3
 
 ### Patch Changes
