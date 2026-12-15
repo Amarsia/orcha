@@ -12,7 +12,7 @@ import {
 } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
@@ -93,10 +93,26 @@ test("CommonJS buildProject, withOrcha, withOrchaMetro, and OrchaWebpackPlugin s
     assert.equal(existsSync(resolve(root, ".orcha/dist/manifest.json")), true);
 
     const { withOrcha } = require("orchajs/next");
+    const relativeManifest = relative(
+      process.cwd(),
+      resolve(root, ".orcha/dist/manifest.json"),
+    ).split(sep).join("/");
+    const manifest = relativeManifest.startsWith("../")
+      ? relativeManifest
+      : `./${relativeManifest}`;
+    const tracingIncludes = {
+      "/*": ["./assets/shared.json"],
+      "/api/other": ["./assets/other.json"],
+    };
     const nextConfig = await withOrcha(
-      { reactStrictMode: true },
-      { projectRoot: root, watch: false },
+      { reactStrictMode: true, outputFileTracingIncludes: tracingIncludes },
+      { projectRoot: root, nextProjectRoot: process.cwd(), watch: false },
     );
+    assert.deepEqual(nextConfig.outputFileTracingIncludes, {
+      ...tracingIncludes,
+      "/*": ["./assets/shared.json", manifest],
+    });
+    assert.deepEqual(tracingIncludes["/*"], ["./assets/shared.json"]);
     assert.equal(typeof nextConfig.webpack, "function");
     const webpackConfig = nextConfig.webpack(
       { resolve: {}, plugins: [] },

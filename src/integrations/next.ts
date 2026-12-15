@@ -1,5 +1,6 @@
-import { resolve } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import { isLocalDevelopment, prepareBuildTooling } from "../build-tooling.js";
+import { COMPILED_MANIFEST_PATH } from "../runtime/manifest-path.js";
 import {
   generatedBundlePath,
   queueRuntimeBuild,
@@ -10,6 +11,8 @@ import { OrchaWebpackPlugin } from "./webpack.js";
 
 export interface OrchaNextOptions {
   projectRoot?: string;
+  /** Directory containing next.config when it differs from the Orcha project root. */
+  nextProjectRoot?: string;
   watch?: boolean;
 }
 
@@ -26,6 +29,7 @@ interface WebpackConfiguration {
 }
 
 interface NextConfiguration {
+  outputFileTracingIncludes?: Record<string, string[]>;
   turbopack?: {
     resolveAlias?: Record<string, unknown>;
     [key: string]: unknown;
@@ -41,7 +45,10 @@ export async function withOrcha<T extends NextConfiguration>(
   configuration: T = {} as T,
   options: OrchaNextOptions = {},
 ): Promise<T> {
-  const projectRoot = resolve(options.projectRoot ?? process.cwd());
+  const projectRoot = resolve(
+    options.projectRoot ?? options.nextProjectRoot ?? process.cwd(),
+  );
+  const nextRoot = resolve(options.nextProjectRoot ?? projectRoot);
   const watch = options.watch !== false && isLocalDevelopment(options.watch);
   if (watch) {
     await prepareBuildTooling(projectRoot, { watch, development: true });
@@ -51,9 +58,22 @@ export async function withOrcha<T extends NextConfiguration>(
   if (watch) {
     watchRuntimeTargets(projectRoot, ["browser", "node"]);
   }
+  const traces = configuration.outputFileTracingIncludes;
+  const relativeManifest = relative(
+    nextRoot,
+    resolve(projectRoot, COMPILED_MANIFEST_PATH),
+  ).split(sep).join("/");
+  const manifest = relativeManifest.startsWith("../")
+    ? relativeManifest
+    : `./${relativeManifest}`;
   const existingWebpack = configuration.webpack;
   return {
     ...configuration,
+    outputFileTracingIncludes: {
+      ...traces,
+      // Next applies this only to routes with a Node server trace.
+      "/*": [...new Set([...(traces?.["/*"] ?? []), manifest])],
+    },
     turbopack: {
       ...configuration.turbopack,
       resolveAlias: {
