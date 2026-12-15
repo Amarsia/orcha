@@ -244,7 +244,7 @@ if (result.status === "completed") {
    require("./orcha");
    ```
 5. **Configure your bundler for React / Next.js / React Native / esbuild:**
-   - **Next.js (`next.config.ts`)**: `export default async () => withOrcha({});` from `orchajs/next`
+   - **Next.js (`next.config.ts`)**: `export default async () => withOrcha({});` from `orchajs/next`. This includes the compiled Orcha manifest in Node server traces. If the Orcha and Next.js roots differ, pass `projectRoot` and `nextProjectRoot`; set Next.js `outputFileTracingRoot` to cover both directories.
    - **React + Vite (`vite.config.ts`)**: `plugins: [orchaVitePlugin(), react()]` from `orchajs/vite`
    - **React + Webpack**: `OrchaWebpackPlugin` from `orchajs/webpack`
    - **Expo (`metro.config.js`)**: `withOrchaExpo(getDefaultConfig(__dirname))` from `orchajs/expo` + `@react-native-async-storage/async-storage`

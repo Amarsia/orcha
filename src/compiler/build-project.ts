@@ -21,6 +21,7 @@ import {
   ensureSandboxDependencies,
   ensureSqliteDependencies,
 } from "../providers/dependencies.js";
+import { COMPILED_MANIFEST_PATH } from "../runtime/manifest-path.js";
 import type {
   CompiledAgentManifest,
   CompiledBundle,
@@ -63,10 +64,7 @@ export async function buildProject(
     projectRoot,
     `.orcha/dist/${bundleFileName(target)}`,
   );
-  const manifestPath = resolve(
-    projectRoot,
-    ".orcha/dist/manifest.json",
-  );
+  const manifestPath = resolve(projectRoot, COMPILED_MANIFEST_PATH);
   if (orcha.isInitialized()) {
     throw new Error(
       "Cannot compile an Orcha project while the shared development runtime is initialized. Await orcha.close() first.",

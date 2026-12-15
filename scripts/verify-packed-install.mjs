@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -26,6 +26,84 @@ function npm(args, { cwd = projectRoot, capture = false, environment = env } = {
 async function assertBuilt(targets) {
   for (const target of [...targets, "manifest.json"]) {
     await access(join(projectRoot, ".orcha/dist", target));
+  }
+}
+
+async function verifyNextDeployment() {
+  const routes = ["chat", "sessions"].map((name) => `app/api/builder/${name}/route.js`);
+  const nextEnv = { ...env, NEXT_TELEMETRY_DISABLED: "1" };
+  npm(
+    ["install", "--save-exact", "--no-audit", "--no-fund", "next@15.5.29", "react@19.1.10", "react-dom@19.1.10"],
+    { environment: nextEnv },
+  );
+  await writeFile(join(projectRoot, "next.config.mjs"), `
+    import { withOrcha } from "orchajs/next";
+    export default () => withOrcha({ output: "standalone" });
+  `);
+  for (const route of routes) {
+    const path = join(projectRoot, route);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, `
+      import { orcha } from "orchajs";
+      export const dynamic = "force-dynamic";
+      export async function GET() {
+        const root = process.env.ORCHA_SMOKE_RUNTIME_ROOT;
+        if (!root) throw new Error("Missing deployed runtime root");
+        orcha.init({
+          root,
+          providers: { openai: "test-key" },
+          agents: { assistant: "./assistant" },
+        });
+        const initialized = typeof orcha.assistant.run === "function";
+        await orcha.close();
+        return Response.json({ initialized });
+      }
+    `);
+  }
+  await rm(join(projectRoot, ".orcha"), { recursive: true });
+  execFileSync(process.execPath, ["node_modules/next/dist/bin/next", "build"], {
+    cwd: projectRoot,
+    env: nextEnv,
+    stdio: "inherit",
+  });
+
+  const manifestPath = ".orcha/dist/manifest.json";
+  for (const route of routes) {
+    const tracePath = join(projectRoot, ".next/server", `${route}.nft.json`);
+    const { files } = JSON.parse(await readFile(tracePath, "utf8"));
+    assert.ok(
+      files.some((path) => resolve(dirname(tracePath), path) === resolve(projectRoot, manifestPath)),
+      `${route} must trace the Orcha manifest`,
+    );
+  }
+
+  const deployment = await mkdtemp(join(tmpdir(), "orchajs-next-deployment-"));
+  try {
+    const standalone = join(deployment, "standalone");
+    await rename(join(projectRoot, ".next/standalone"), standalone);
+    await access(join(standalone, manifestPath));
+    // Keep deployment verification independent of the source-registry fallback.
+    await rm(join(standalone, "orcha"), { recursive: true, force: true });
+    for (const route of routes) {
+      execFileSync(process.execPath, ["--input-type=commonjs", "-e", `
+        const assert = require("node:assert/strict");
+        const { routeModule } = require(${JSON.stringify(`./.next/server/${route}`)});
+        (async () => {
+          const response = await routeModule.userland.GET();
+          assert.equal(response.status, 200);
+          assert.deepEqual(await response.json(), { initialized: true });
+        })().catch((error) => {
+          console.error(error);
+          process.exitCode = 1;
+        });
+      `], {
+        cwd: standalone,
+        env: { ...nextEnv, ORCHA_SMOKE_RUNTIME_ROOT: standalone },
+        stdio: "inherit",
+      });
+    }
+  } finally {
+    await rm(deployment, { recursive: true, force: true });
   }
 }
 
@@ -134,7 +212,8 @@ try {
   `], { cwd: projectRoot, env: ciEnvironment, stdio: "inherit" });
   await assertBuilt(["bundle.react-native.js"]);
   assert.equal(await readFile(packagePath, "utf8"), ciManifest);
-  console.log("Verified local setup, production-only reinstall, and Expo compilation in CI without a watcher.");
+  await verifyNextDeployment();
+  console.log("Verified local setup, production-only reinstall, Expo CI, and a standalone Next.js deployment.");
 } finally {
   await rm(projectRoot, { recursive: true, force: true });
 }

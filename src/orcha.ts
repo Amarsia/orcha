@@ -20,6 +20,7 @@ import {
 } from "./runtime/compiler-hook.js";
 import { createOrcha } from "./runtime/create-orcha.js";
 import type { Orcha, OrchaClient } from "./runtime/create-orcha.js";
+import { COMPILED_MANIFEST_PATH } from "./runtime/manifest-path.js";
 import { setMcpClientFactory } from "./runtime/mcp/client.js";
 import {
   importRuntimeModule,
@@ -244,7 +245,7 @@ function loadCompiledManifest(
 }
 
 function compiledManifestPath(projectRoot: string): string {
-  return resolve(projectRoot, ".orcha/dist/manifest.json");
+  return resolve(projectRoot, COMPILED_MANIFEST_PATH);
 }
 
 function compileRegistryAtRuntime(
