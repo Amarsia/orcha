@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
-  cp,
   mkdir,
   mkdtemp,
   readFile,
@@ -15,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 import { build } from "esbuild";
+import { copyPackageToConsumerNodeModules } from "./helpers/consumer-package.mjs";
 
 const executeFile = promisify(execFile);
 const repositoryRoot = resolve(
@@ -96,20 +96,7 @@ test("emitted declaration files avoid inline type import/export specifiers for o
 test("bundled default entry runs a zero-config agent without unused optional peers", async () => {
   const root = await mkdtemp(resolve(tmpdir(), "orchajs-bundled-runtime-"));
   try {
-    const packageRoot = resolve(root, "node_modules/orchajs");
-    await mkdir(packageRoot, { recursive: true });
-    await cp(
-      resolve(repositoryRoot, "package.json"),
-      resolve(packageRoot, "package.json"),
-    );
-    await cp(resolve(repositoryRoot, "dist"), resolve(packageRoot, "dist"), {
-      recursive: true,
-    });
-    await cp(
-      resolve(repositoryRoot, "dist-cjs"),
-      resolve(packageRoot, "dist-cjs"),
-      { recursive: true },
-    );
+    await copyPackageToConsumerNodeModules(root);
     await mkdir(resolve(root, "orcha/assistant"), { recursive: true });
     await writeFile(
       resolve(root, "orcha/assistant/index.json"),

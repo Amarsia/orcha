@@ -4,7 +4,10 @@ import type {
   Usage,
 } from "../types.js";
 import { createProviderHttpError, OrchaError } from "../errors.js";
-import { prepareLocalFileForProvider } from "../file-parser.js";
+import {
+  hasLocalFileAttachment,
+  prepareLocalFileForProvider,
+} from "../file-parser.js";
 import { resolveProviderStructuredOutput } from "../runtime/structured-output.js";
 import { readServerSentEvents } from "./sse.js";
 import { createProviderTimeout } from "./timeout.js";
@@ -590,7 +593,9 @@ async function toAnthropicMessages(
         };
       }
 
-      anthropicMessageCache.set(message, converted);
+      if (!hasLocalFileAttachment(message)) {
+        anthropicMessageCache.set(message, converted);
+      }
       return {
         role: converted.role,
         content: Array.isArray(converted.content)
@@ -620,6 +625,9 @@ async function toAnthropicUserBlocks(
       "anthropic",
       parsedFileContext,
     );
+    if (prepared.mode === "missing") {
+      return [{ type: "text", text: prepared.text }];
+    }
     if (prepared.mode === "parsed_text") {
       const blocks: unknown[] = [
         {

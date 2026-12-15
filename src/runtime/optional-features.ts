@@ -1,20 +1,15 @@
 import type { ProviderResponseGenerator } from "../providers/types.js";
+import type {
+  CloudSessionDataStoreOptions as CloudSessionDataStoreFactoryOptions,
+  CloudSessionStoreOptions as CloudSessionStoreFactoryOptions,
+} from "../storage/cloud.js";
 import type { SessionDataStore } from "../storage/session-data-store.js";
 import type { SessionStore } from "../types.js";
 
-export interface CloudSessionStoreFactoryOptions {
-  local: SessionStore;
-  key: string;
-  endpoint?: string;
-  agentName: string;
-}
-
-export interface CloudSessionDataStoreFactoryOptions {
-  local: SessionDataStore;
-  key: string;
-  endpoint?: string;
-  agentName: string;
-}
+export type {
+  CloudSessionDataStoreFactoryOptions,
+  CloudSessionStoreFactoryOptions,
+};
 
 export type CloudSessionStoreFactory = (
   options: CloudSessionStoreFactoryOptions,

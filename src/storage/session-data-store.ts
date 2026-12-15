@@ -1,3 +1,5 @@
+import type { CloudStorageFlushOptions } from "../types.js";
+
 export type SessionDataValueKind =
   | "object"
   | "array"
@@ -54,7 +56,7 @@ export interface SessionDataStore {
   readonly cloudStoragePendingCount?: number | undefined;
   readonly cloudStorageLastError?: Error | undefined;
   refreshCloudSessionData?(sessionId: string): Promise<void>;
-  flushCloudStorage?(options?: { timeoutMs?: number }): Promise<void>;
+  flushCloudStorage?(options?: CloudStorageFlushOptions): Promise<void>;
   closeCloudStorage?(options?: { timeoutMs?: number }): Promise<void>;
 }
 

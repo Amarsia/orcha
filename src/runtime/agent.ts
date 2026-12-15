@@ -52,6 +52,8 @@ import type {
   SessionMetadata,
   SessionSnapshot,
   SessionStore,
+  SessionStoreReadOptions,
+  SessionStoreReference,
   SessionUpdate,
   ToolResult,
   ToolResumeInput,
@@ -119,6 +121,7 @@ import {
   sessionStorageToolDefinitions,
   withSessionRefSchema,
 } from "./session-data-protocol.js";
+import type { RuntimePlatform } from "./platform.js";
 
 interface PendingClientActions {
   run: number;
@@ -162,6 +165,7 @@ export class RuntimeAgent implements AgentRuntime {
   readonly #sessionIdPrefix: string;
   readonly #projectRoot: string;
   readonly #randomUUID: () => string;
+  readonly #scheduleBackgroundTask: RuntimePlatform["scheduleBackgroundTask"];
   readonly #mcp: McpClientPool;
   readonly #evaluationTasks = new Map<
     string,
@@ -186,6 +190,7 @@ export class RuntimeAgent implements AgentRuntime {
     sessionIdPrefix?: string;
     projectRoot?: string;
     randomUUID?: () => string;
+    scheduleBackgroundTask?: RuntimePlatform["scheduleBackgroundTask"];
   }) {
     this.#manifest = options.manifest;
     this.#configuration = options.configuration;
@@ -201,6 +206,7 @@ export class RuntimeAgent implements AgentRuntime {
     this.#sessionIdPrefix = options.sessionIdPrefix ?? "ses_";
     this.#projectRoot = options.projectRoot ?? ".";
     this.#randomUUID = options.randomUUID ?? portableRandomUUID;
+    this.#scheduleBackgroundTask = options.scheduleBackgroundTask;
     this.#mcp = new McpClientPool(
       options.manifest.mcpServers ?? {},
       options.configuration.mcp,
@@ -529,11 +535,40 @@ export class RuntimeAgent implements AgentRuntime {
       publishSnapshot: ExecutionSnapshotPublisher<unknown>,
     ) => Promise<RunResult>,
   ): Execution {
-    return createExecution(sessionId, execute, async () => {
+    const execution = createExecution(sessionId, execute, async () => {
       const task = this.#evaluationTasks.get(sessionId);
       this.#evaluationTasks.delete(sessionId);
       return task ? task : [];
     });
+    if (this.#configuration.storage?.strategy === "cloud") {
+      try {
+        // Register in the originating request, before it can return a response.
+        this.#scheduleBackgroundTask?.(async () => {
+          // Failed runs can also leave session events to upload.
+          await execution.result.catch(() => undefined);
+          try {
+            await this.#flushCloudSession(sessionId);
+          } catch (error) {
+            console.warn(`[orcha] Background cloud sync failed for ${sessionId}.`, error);
+          }
+        });
+      } catch (error) {
+        console.warn(`[orcha] Could not register background cloud sync for ${sessionId}.`, error);
+      }
+    }
+    return execution;
+  }
+
+  async #flushCloudSession(sessionId: string): Promise<void> {
+    if (this.#configuration.storage?.strategy !== "cloud") return;
+    const options = { sessionId, timeoutMs: 10_000 };
+    const results = await Promise.allSettled([
+      this.#store.flushCloudStorage?.(options),
+      this.#dataStore.flushCloudStorage?.(options),
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
   }
 
   async #recordRejectedRun(
@@ -544,7 +579,7 @@ export class RuntimeAgent implements AgentRuntime {
     errorCode: OrchaErrorCode = "invalid_input",
   ): Promise<RunResult> {
     return this.#withSessionExecutionLock(sessionId, async () => {
-      const events = await this.#readSession(sessionId);
+      const events = await this.#readSession(sessionId, { refresh: !createSession });
       if (!createSession && events.length === 0) {
         return failure(
           sessionId,
@@ -674,9 +709,11 @@ export class RuntimeAgent implements AgentRuntime {
 
   async list(options: SessionListOptions = {}): Promise<SessionList> {
     const { page, pageSize } = normalizePagination(options);
-    let sessionIds: string[];
+    let references: SessionStoreReference[];
     try {
-      sessionIds = await this.#store.listSessionIds();
+      references = this.#store.listSessionReferences
+        ? await this.#store.listSessionReferences()
+        : (await this.#store.listSessionIds()).map((sessionId) => ({ sessionId }));
     } catch (error) {
       throw new OrchaError(
         "storage_error",
@@ -684,23 +721,31 @@ export class RuntimeAgent implements AgentRuntime {
         { retryable: true, cause: error },
       );
     }
-    const snapshots = (
-      await Promise.all(
-        sessionIds.map(async (sessionId) => {
-          const events = await this.#readSession(sessionId);
-          const agent = events.find(
-            (event) => event.type === "session.created",
-          )?.data.agent;
-          return agent === this.#agentKey && this.#sessionVisible(events)
-            ? projectSessionSnapshot(events)
+    const snapshots: SessionSnapshot[] = [];
+    // Cloud listings contain IDs, not metadata. Bound concurrent history reads.
+    const batchSize = 8;
+    for (let offset = 0; offset < references.length; offset += batchSize) {
+      const batch = await Promise.all(
+        references.slice(offset, offset + batchSize).map(async (reference) => {
+          const events = await this.#readSession(reference.sessionId, {
+            minimumSequence: reference.latestSequence,
+            cache: false,
+          });
+          if (sessionAgent(events) !== this.#agentKey || !this.#sessionVisible(events)) {
+            return undefined;
+          }
+          const snapshot = projectSessionSnapshot(events);
+          return (!options.status || snapshot.status === options.status) &&
+            metadataMatches(snapshot.metadata, options.metadata)
+            ? snapshot
             : undefined;
         }),
-      )
-    )
-      .filter((item): item is SessionSnapshot => item !== undefined)
-      .filter((item) => !options.status || item.status === options.status)
-      .filter((item) => metadataMatches(item.metadata, options.metadata))
-      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+      );
+      for (const snapshot of batch) {
+        if (snapshot) snapshots.push(snapshot);
+      }
+    }
+    snapshots.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
     const start = (page - 1) * pageSize;
 
     return {
@@ -729,10 +774,13 @@ export class RuntimeAgent implements AgentRuntime {
   }
 
   async pause(sessionId: string): Promise<SessionSnapshot> {
-    let events = await this.#readSession(sessionId);
+    let events = await this.#readSession(sessionId, {
+      refresh: !this.#activeSessions.has(sessionId),
+    });
     this.#assertOwnedSession(sessionId, events);
     const current = projectSessionSnapshot(events);
     if (current.status === "paused") {
+      await this.#flushCloudSession(sessionId);
       return current;
     }
 
@@ -762,6 +810,7 @@ export class RuntimeAgent implements AgentRuntime {
     events = await this.#readSession(sessionId);
     const snapshot = projectSessionSnapshot(events);
     if (snapshot.status === "paused") {
+      await this.#flushCloudSession(sessionId);
       return snapshot;
     }
     const activeRun =
@@ -793,6 +842,7 @@ export class RuntimeAgent implements AgentRuntime {
       ),
     ];
     await this.#store.append(sessionId, pauseEvents);
+    await this.#flushCloudSession(sessionId);
     return projectSessionSnapshot([...events, ...pauseEvents]);
   }
 
@@ -835,7 +885,7 @@ export class RuntimeAgent implements AgentRuntime {
     update: SessionUpdate,
   ): Promise<SessionSnapshot> {
     return this.#withSessionMutationLock(sessionId, async () => {
-      const events = await this.#readSession(sessionId);
+      const events = await this.#readSession(sessionId, { refresh: true });
       this.#assertOwnedSession(sessionId, events);
       if (
         update.name === undefined &&
@@ -860,6 +910,7 @@ export class RuntimeAgent implements AgentRuntime {
         "session",
       );
       await this.#store.append(sessionId, [event]);
+      await this.#flushCloudSession(sessionId);
       return projectSessionSnapshot([...events, event]);
     });
   }
@@ -869,7 +920,7 @@ export class RuntimeAgent implements AgentRuntime {
     options?: ContextCompactOptions,
   ): Promise<ContextCompactionResult> {
     return this.#withSessionMutationLock(sessionId, async () => {
-      const events = await this.#readSession(sessionId);
+      const events = await this.#readSession(sessionId, { refresh: true });
       this.#assertOwnedSession(sessionId, events);
       const writer = new SessionEventWriter(sessionId, events);
       const rootSessionId =
@@ -894,7 +945,9 @@ export class RuntimeAgent implements AgentRuntime {
         dataHandle,
         systemPrompt,
       );
-      return compactSessionManually(events, deps, options);
+      const result = await compactSessionManually(events, deps, options);
+      await this.#flushCloudSession(sessionId);
+      return result;
     });
   }
 
@@ -946,9 +999,12 @@ export class RuntimeAgent implements AgentRuntime {
     return this.#delegatedOnly === Boolean(sessionLineage(events));
   }
 
-  async #readSession(sessionId: string): Promise<SessionEvent[]> {
+  async #readSession(
+    sessionId: string,
+    options?: SessionStoreReadOptions,
+  ): Promise<SessionEvent[]> {
     try {
-      return await this.#store.read(sessionId);
+      return await this.#store.read(sessionId, options);
     } catch (error) {
       throw new OrchaError(
         "storage_error",
@@ -1148,7 +1204,7 @@ export class RuntimeAgent implements AgentRuntime {
     }
 
     return this.#withSessionExecutionLock(sessionId, async () => {
-      let previousEvents = await this.#readSession(sessionId);
+      let previousEvents = await this.#readSession(sessionId, { refresh: !createSession });
       if (!createSession && previousEvents.length === 0) {
         return failure(
           sessionId,
@@ -1329,7 +1385,7 @@ export class RuntimeAgent implements AgentRuntime {
     }
 
     return this.#withSessionExecutionLock(sessionId, async () => {
-      const events = await this.#readSession(sessionId);
+      const events = await this.#readSession(sessionId, { refresh: true });
       if (events.length === 0) {
         return failure(
           sessionId,

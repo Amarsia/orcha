@@ -8,8 +8,11 @@ import {
   isInlineBlobUri,
   readLocalFileContent,
 } from "./file-content.js";
-import type { ParsedFileStorageContext } from "./providers/types.js";
-import type { LocalFileContent, ProviderName } from "./types.js";
+import type {
+  ParsedFileStorageContext,
+  ProviderMessage,
+} from "./providers/types.js";
+import type { LocalFileContent, MessageContent, ProviderName } from "./types.js";
 
 const PARSER_VERSION = "v3";
 const MAX_PARSED_CACHE_ENTRIES = 64;
@@ -55,6 +58,10 @@ export interface ParsedLocalDocument {
 }
 
 export type PreparedProviderFile =
+  | {
+      mode: "missing";
+      text: string;
+    }
   | {
       mode: "parsed_text";
       document: ParsedLocalDocument;
@@ -414,8 +421,51 @@ export async function prepareLocalFileForProvider(
   storageContext?: ParsedFileStorageContext,
 ): Promise<PreparedProviderFile> {
   const fileName = portableBasename(content.filePath);
+  try {
+    return await prepareAvailableFile(
+      content,
+      provider,
+      fileName,
+      storageContext,
+    );
+  } catch (error) {
+    // Both the document parser and the binary reader wrap filesystem errors.
+    const cause = error instanceof OrchaError ? error.cause : undefined;
+    if (
+      isInlineBlobUri(content.filePath) ||
+      !(error instanceof OrchaError) ||
+      error.details?.filePath !== content.filePath ||
+      !cause ||
+      typeof cause !== "object" ||
+      !("code" in cause) ||
+      (cause.code !== "ENOENT" && cause.code !== "ENOTDIR")
+    ) {
+      throw error;
+    }
+    return {
+      mode: "missing",
+      text: `[Attachment ${JSON.stringify(fileName)} is no longer available. Ask the user to reattach it if you still need it.]`,
+    };
+  }
+}
+
+// Converted messages must not outlive the local files they embed.
+export function hasLocalFileAttachment(message: ProviderMessage): boolean {
+  const isLocalFile = (content: MessageContent) =>
+    content.type === "file" && !isInlineBlobUri(content.filePath);
+  return message.role === "user"
+    ? Array.isArray(message.content) && message.content.some(isLocalFile)
+    : message.role === "tool" &&
+        message.results.some((result) => result.contents?.some(isLocalFile));
+}
+
+async function prepareAvailableFile(
+  content: LocalFileContent,
+  provider: ProviderName,
+  fileName: string,
+  storageContext?: ParsedFileStorageContext,
+): Promise<PreparedProviderFile> {
   const kind = classifyLocalFile(content.filePath, content.mimeType);
-  assertProviderSupportsFileKind(provider, kind, fileName, content.mimeType);
 
   if (
     kind === "text" ||
@@ -435,20 +485,16 @@ export async function prepareLocalFileForProvider(
   }
 
   // Binary attachment (image, pdf, audio, video).
-  if (isInlineBlobUri(content.filePath)) {
-    const loaded = await loadOrHydrateInlineBinary(content, storageContext);
-    return {
-      mode: "binary",
-      kind,
-      fileName: loaded.fileName,
-      mimeType: content.mimeType,
-      base64: loaded.base64,
-      dataUri: loaded.dataUri,
-      bytes: loaded.bytes,
-    };
+  const inline = isInlineBlobUri(content.filePath);
+  if (inline) {
+    assertProviderSupportsFileKind(provider, kind, fileName, content.mimeType);
   }
-
-  const loaded = await readLocalFileContent(content);
+  const loaded = inline
+    ? await loadOrHydrateInlineBinary(content, storageContext)
+    : await readLocalFileContent(content);
+  if (!inline) {
+    assertProviderSupportsFileKind(provider, kind, fileName, content.mimeType);
+  }
   return {
     mode: "binary",
     kind,

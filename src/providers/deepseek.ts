@@ -1,5 +1,8 @@
 import { createProviderHttpError, OrchaError } from "../errors.js";
-import { prepareLocalFileForProvider } from "../file-parser.js";
+import {
+  hasLocalFileAttachment,
+  prepareLocalFileForProvider,
+} from "../file-parser.js";
 import { resolveProviderStructuredOutput } from "../runtime/structured-output.js";
 import type {
   MessageContent,
@@ -250,7 +253,9 @@ async function toDeepSeekMessages(
       });
     }
 
-    deepSeekMessageCache.set(message, converted);
+    if (!hasLocalFileAttachment(message)) {
+      deepSeekMessageCache.set(message, converted);
+    }
     output.push(...converted);
   }
 
@@ -273,6 +278,10 @@ async function textOnlyContent(
         "deepseek",
         parsedFileContext,
       );
+      if (prepared.mode === "missing") {
+        text.push(prepared.text);
+        continue;
+      }
       if (prepared.mode === "parsed_text") {
         const suffix =
           prepared.document.images.length > 0

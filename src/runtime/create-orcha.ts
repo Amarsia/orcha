@@ -303,6 +303,7 @@ class OrchaRuntimeCore implements Orcha {
         delegatedOnly,
         projectRoot,
         randomUUID: this.#platform.randomUUID,
+        scheduleBackgroundTask: this.#platform.scheduleBackgroundTask,
       });
     };
 

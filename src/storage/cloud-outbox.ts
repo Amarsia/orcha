@@ -6,7 +6,13 @@ import type {
   SessionDataPathResolution,
   SessionDataStore,
 } from "./session-data-store.js";
-import type { SessionEvent, SessionStore } from "../types.js";
+import type {
+  CloudStorageFlushOptions,
+  SessionEvent,
+  SessionStore,
+  SessionStoreReadOptions,
+  SessionStoreReference,
+} from "../types.js";
 
 export interface CloudSessionStoreOptions {
   local: SessionStore;
@@ -29,6 +35,7 @@ interface RemoteEventPage {
 
 const MAX_CONCURRENT_SESSIONS = 4;
 const MAX_BATCH_EVENTS = 100;
+const MAX_READ_EVENTS = 200;
 const FETCH_TIMEOUT_MS = 30_000;
 const RETRY_BASE_MS = 250;
 const RETRY_MAX_MS = 30_000;
@@ -36,6 +43,46 @@ const RECOVERY_ATTEMPTS = 4;
 
 class RemoteUnavailableError extends Error {}
 class RemoteConflictError extends Error {}
+
+async function drainCloudOutbox(options: {
+  sessionId?: string;
+  deadline: number;
+  pending: ReadonlyMap<string, unknown>;
+  running: ReadonlySet<string>;
+  parked: Set<string>;
+  retryTimers: Map<string, ReturnType<typeof setTimeout>>;
+  schedule: () => void;
+  waitForState: () => Promise<void>;
+  lastError: () => Error | undefined;
+}): Promise<void> {
+  const { sessionId, pending, running, parked, retryTimers } = options;
+  for (const [id, timer] of retryTimers) {
+    if (sessionId !== undefined && sessionId !== id) continue;
+    clearTimeout(timer);
+    retryTimers.delete(id);
+  }
+  if (sessionId === undefined) parked.clear();
+  else parked.delete(sessionId);
+
+  options.schedule();
+  while (true) {
+    const queued = sessionId === undefined
+      ? [...pending.keys()]
+      : pending.has(sessionId) ? [sessionId] : [];
+    const delivering = sessionId === undefined
+      ? running.size > 0
+      : running.has(sessionId);
+    if (!delivering && queued.length === 0) return;
+    if (
+      Date.now() >= options.deadline ||
+      (!delivering && queued.every((id) => parked.has(id) && !retryTimers.has(id)))
+    ) {
+      throw incompleteFlushError(queued.length, options.lastError());
+    }
+    await options.waitForState();
+    options.schedule();
+  }
+}
 
 /**
  * A durable local-first outbox. Local appends never wait for cloud I/O; the
@@ -46,6 +93,7 @@ export class CloudSessionStore implements SessionStore {
   readonly #key: string;
   readonly #endpoint: string;
   readonly #agentName: string;
+  readonly #refreshes = new Map<string, Promise<void>>();
   readonly #targets = new Map<string, number>();
   readonly #running = new Set<string>();
   readonly #tasks = new Map<string, Promise<void>>();
@@ -90,7 +138,29 @@ export class CloudSessionStore implements SessionStore {
     return this.#lastError;
   }
 
-  async read(sessionId: string): Promise<SessionEvent[]> {
+  async read(
+    sessionId: string,
+    options: SessionStoreReadOptions = {},
+  ): Promise<SessionEvent[]> {
+    if (options.refresh) {
+      await this.refreshCloudSession(sessionId);
+      return this.#local.read(sessionId);
+    }
+    const local = await this.#local.read(sessionId);
+    const sequence = lastSequence(local);
+    if (local.length > 0 && sequence >= (options.minimumSequence ?? 0)) {
+      return local;
+    }
+    if (local.length === 0 && options.minimumSequence === 0) return local;
+    if (options.cache === false) {
+      // Preserve an unacknowledged local tail rather than mixing divergent events.
+      if (sequence > 0 && await this.#getAcknowledgement(sessionId) !== sequence) {
+        return local;
+      }
+      const remote = await this.#readRemoteTail(sessionId, sequence);
+      return [...local, ...remote.events];
+    }
+    await this.refreshCloudSession(sessionId);
     return this.#local.read(sessionId);
   }
 
@@ -105,7 +175,18 @@ export class CloudSessionStore implements SessionStore {
     this.#queue(sessionId, lastSequence(events));
   }
 
-  async refreshCloudSession(sessionId: string): Promise<void> {
+  refreshCloudSession(sessionId: string): Promise<void> {
+    let refresh = this.#refreshes.get(sessionId);
+    if (!refresh) {
+      refresh = this.#refreshSession(sessionId).finally(() => {
+        this.#refreshes.delete(sessionId);
+      });
+      this.#refreshes.set(sessionId, refresh);
+    }
+    return refresh;
+  }
+
+  async #refreshSession(sessionId: string): Promise<void> {
     if (this.#closing || this.#closed) {
       throw storageError("Cloud session storage is closing or closed.");
     }
@@ -124,7 +205,50 @@ export class CloudSessionStore implements SessionStore {
   }
 
   async listSessionIds(): Promise<string[]> {
-    return this.#local.listSessionIds();
+    return (await this.listSessionReferences()).map(({ sessionId }) => sessionId);
+  }
+
+  async listSessionReferences(): Promise<SessionStoreReference[]> {
+    const sessions = new Map<string, SessionStoreReference>();
+    const seenCursors = new Set<string>();
+    const url = new URL(`${this.#endpoint}/v3/session-storage/sessions`);
+    url.searchParams.set("agent_name", this.#agentName);
+    url.searchParams.set("limit", "100");
+    for (;;) {
+      const body = await this.#request(url);
+      if (!isRecord(body) || !Array.isArray(body.items)) {
+        throw storageError("Amarsia returned an invalid session list.");
+      }
+      for (const item of body.items) {
+        if (
+          !isRecord(item) ||
+          typeof item.session_id !== "string" ||
+          !item.session_id ||
+          typeof item.latest_sequence !== "number" ||
+          !Number.isInteger(item.latest_sequence) ||
+          item.latest_sequence < 0
+        ) {
+          throw storageError("Amarsia returned an invalid session reference.");
+        }
+        const sessionId = item.session_id;
+        const latestSequence = Math.max(
+          sessions.get(sessionId)?.latestSequence ?? 0,
+          item.latest_sequence,
+        );
+        sessions.set(sessionId, { sessionId, latestSequence });
+      }
+      const cursor = body.next_cursor;
+      if (cursor === undefined || cursor === null) break;
+      if (typeof cursor !== "string" || !cursor || seenCursors.has(cursor)) {
+        throw storageError("Amarsia returned an invalid session list cursor.");
+      }
+      seenCursors.add(cursor);
+      url.searchParams.set("cursor", cursor);
+    }
+    for (const sessionId of await this.#local.listSessionIds()) {
+      if (!sessions.has(sessionId)) sessions.set(sessionId, { sessionId });
+    }
+    return [...sessions.values()];
   }
 
   subscribe(
@@ -148,7 +272,7 @@ export class CloudSessionStore implements SessionStore {
   }
 
   async flushCloudStorage(
-    options: { timeoutMs?: number } = {},
+    options: CloudStorageFlushOptions = {},
   ): Promise<void> {
     if (this.#closed) throw storageError("Cloud session storage is closed.");
     const timeoutMs = Math.max(0, options.timeoutMs ?? 2_000);
@@ -156,10 +280,11 @@ export class CloudSessionStore implements SessionStore {
     if (!(await this.#waitWithin(this.#recovery, deadline))) {
       throw incompleteFlushError(this.#targets.size, this.#lastError);
     }
-    if (
-      this.#recoveryDiscoveryFailed ||
-      this.#recoveryFailures.size > 0
-    ) {
+    const recoveryFailed = () =>
+      options.sessionId === undefined
+        ? this.#recoveryDiscoveryFailed || this.#recoveryFailures.size > 0
+        : this.#recoveryFailures.has(options.sessionId);
+    if (recoveryFailed()) {
       let recovered = false;
       try {
         recovered = await this.#waitWithin(
@@ -170,39 +295,24 @@ export class CloudSessionStore implements SessionStore {
         this.#recoveryDiscoveryFailed = true;
         this.#recordError(error);
       }
-      if (
-        !recovered ||
-        this.#recoveryDiscoveryFailed ||
-        this.#recoveryFailures.size > 0
-      ) {
+      if (!recovered || recoveryFailed()) {
         throw incompleteFlushError(
           this.#targets.size + this.#recoveryFailures.size,
           this.#lastError,
         );
       }
     }
-    this.#retryTimers.forEach((timer, sessionId) => {
-      clearTimeout(timer);
-      this.#retryTimers.delete(sessionId);
+    await drainCloudOutbox({
+      sessionId: options.sessionId,
+      deadline,
+      pending: this.#targets,
+      running: this.#running,
+      parked: this.#parked,
+      retryTimers: this.#retryTimers,
+      schedule: () => this.#schedule(),
+      waitForState: () => this.#waitForState(deadline),
+      lastError: () => this.#lastError,
     });
-    this.#parked.clear();
-    this.#schedule();
-    while (this.#targets.size > 0 || this.#running.size > 0) {
-      if (
-        this.#running.size === 0 &&
-        this.#retryTimers.size === 0 &&
-        [...this.#targets.keys()].every((sessionId) =>
-          this.#parked.has(sessionId),
-        )
-      ) {
-        throw incompleteFlushError(this.#targets.size, this.#lastError);
-      }
-      if (Date.now() >= deadline) {
-        throw incompleteFlushError(this.#targets.size, this.#lastError);
-      }
-      await this.#waitForState(deadline);
-      this.#schedule();
-    }
   }
 
   async closeCloudStorage(
@@ -557,7 +667,7 @@ export class CloudSessionStore implements SessionStore {
     );
     url.searchParams.set("agent_name", this.#agentName);
     url.searchParams.set("after_sequence", String(afterSequence));
-    url.searchParams.set("limit", String(MAX_BATCH_EVENTS));
+    url.searchParams.set("limit", String(MAX_READ_EVENTS));
     const body = await this.#request(url);
     if (
       !isRecord(body) ||
@@ -573,7 +683,7 @@ export class CloudSessionStore implements SessionStore {
       if (event.sequence !== expected) throw divergenceError(sessionId, expected);
       expected += 1;
     }
-    if (events.length > MAX_BATCH_EVENTS) {
+    if (events.length > MAX_READ_EVENTS) {
       throw storageError("Amarsia returned an oversized session event page.");
     }
     if (lastSequence(events) > (body.latest_sequence as number)) {
@@ -973,35 +1083,24 @@ export class CloudSessionDataStore implements SessionDataStore {
   }
 
   async flushCloudStorage(
-    options: { timeoutMs?: number } = {},
+    options: CloudStorageFlushOptions = {},
   ): Promise<void> {
     if (this.#closed) {
       throw storageError("Cloud session data storage is closed.");
     }
     const timeoutMs = Math.max(0, options.timeoutMs ?? 2_000);
     const deadline = Date.now() + timeoutMs;
-    this.#retryTimers.forEach((timer, sessionId) => {
-      clearTimeout(timer);
-      this.#retryTimers.delete(sessionId);
+    await drainCloudOutbox({
+      sessionId: options.sessionId,
+      deadline,
+      pending: this.#pending,
+      running: this.#running,
+      parked: this.#parked,
+      retryTimers: this.#retryTimers,
+      schedule: () => this.#schedule(),
+      waitForState: () => this.#waitForState(deadline),
+      lastError: () => this.#lastError,
     });
-    this.#parked.clear();
-    this.#schedule();
-    while (this.#pending.size > 0 || this.#running.size > 0) {
-      if (
-        this.#running.size === 0 &&
-        this.#retryTimers.size === 0 &&
-        [...this.#pending.keys()].every((sessionId) =>
-          this.#parked.has(sessionId),
-        )
-      ) {
-        throw incompleteFlushError(this.#pending.size, this.#lastError);
-      }
-      if (Date.now() >= deadline) {
-        throw incompleteFlushError(this.#pending.size, this.#lastError);
-      }
-      await this.#waitForState(deadline);
-      this.#schedule();
-    }
   }
 
   async closeCloudStorage(

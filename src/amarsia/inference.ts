@@ -1,6 +1,6 @@
 import { OrchaError } from "../errors.js";
 import {
-  classifyLocalFile,
+  hasLocalFileAttachment,
   prepareLocalFileForProvider,
 } from "../file-parser.js";
 import { readServerSentEvents } from "../providers/sse.js";
@@ -100,8 +100,6 @@ async function generateThroughAmarsia(
       `Amarsia Responses does not support "${request.outputType}" as a direct agent output.`,
     );
   }
-  assertProviderSupportsMessageContent(provider, request.messages);
-
   const gatewayProvider =
     provider === "vertexai" ? "googlegenai" : provider;
   const responsesInput = await toResponsesInput(
@@ -198,47 +196,6 @@ async function generateThroughAmarsia(
     throw error;
   } finally {
     timeout.cleanup();
-  }
-}
-
-function assertProviderSupportsMessageContent(
-  provider: ProviderName,
-  messages: ProviderMessage[],
-): void {
-  if (!TEXT_ONLY_AMARSIA_PROVIDERS.has(provider)) {
-    return;
-  }
-  const checkBlock = (block: MessageContent): void => {
-    if (block.type === "text") {
-      return;
-    }
-    if (block.type === "file") {
-      const kind = classifyLocalFile(block.filePath, block.mimeType);
-      if (
-        kind === "text" ||
-        kind === "docx" ||
-        kind === "xlsx" ||
-        kind === "pptx"
-      ) {
-        return;
-      }
-      throw deepSeekMultimodalError(`${kind} (${block.mimeType})`);
-    }
-    throw deepSeekMultimodalError(block.type);
-  };
-  for (const message of messages) {
-    if (message.role === "user" && Array.isArray(message.content)) {
-      for (const block of message.content) {
-        checkBlock(block);
-      }
-    }
-    if (message.role === "tool") {
-      for (const result of message.results) {
-        for (const block of result.contents ?? []) {
-          checkBlock(block);
-        }
-      }
-    }
   }
 }
 
@@ -350,9 +307,11 @@ async function toResponsesInput(
         }
       }
 
-      const nextMap = perProvider ?? new Map<ProviderName, unknown[]>();
-      nextMap.set(provider, converted);
-      gatewayMessageCache.set(message, nextMap);
+      if (!hasLocalFileAttachment(message)) {
+        const nextMap = perProvider ?? new Map<ProviderName, unknown[]>();
+        nextMap.set(provider, converted);
+        gatewayMessageCache.set(message, nextMap);
+      }
       return converted;
     }),
   );
@@ -373,6 +332,9 @@ async function toResponsesUserContent(
       provider,
       parsedFileContext,
     );
+    if (prepared.mode === "missing") {
+      return [{ type: "input_text", text: prepared.text }];
+    }
     if (prepared.mode === "parsed_text") {
       const blocks: unknown[] = [
         {
@@ -409,6 +371,9 @@ async function toResponsesUserContent(
             mime_type: prepared.mimeType,
           },
     ];
+  }
+  if (TEXT_ONLY_AMARSIA_PROVIDERS.has(provider)) {
+    throw deepSeekMultimodalError(content.type);
   }
   if (content.type === "image") {
     return [
