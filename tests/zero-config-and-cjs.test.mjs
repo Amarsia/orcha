@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import {
-  cp,
   mkdir,
   mkdtemp,
   readFile,
@@ -16,6 +15,7 @@ import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
+import { copyPackageToConsumerNodeModules } from "./helpers/consumer-package.mjs";
 
 const executeFile = promisify(execFile);
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -60,19 +60,6 @@ async function createZeroConfigFixture(root) {
     await mkdir(dirname(filePath), { recursive: true });
     await writeFile(filePath, contents, "utf8");
   }
-}
-
-async function copyPackageToConsumerNodeModules(root) {
-  const consumerPackageRoot = resolve(root, "node_modules/orchajs");
-  await mkdir(consumerPackageRoot, { recursive: true });
-  await cp(resolve(repositoryRoot, "package.json"), resolve(consumerPackageRoot, "package.json"));
-  await cp(resolve(repositoryRoot, "dist"), resolve(consumerPackageRoot, "dist"), {
-    recursive: true,
-  });
-  await cp(resolve(repositoryRoot, "dist-cjs"), resolve(consumerPackageRoot, "dist-cjs"), {
-    recursive: true,
-  });
-  return consumerPackageRoot;
 }
 
 test("CommonJS buildProject, withOrcha, withOrchaMetro, and OrchaWebpackPlugin share state with ESM orcha/index.ts", async () => {

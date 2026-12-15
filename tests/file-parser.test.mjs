@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -89,7 +89,7 @@ function buildZip(entries) {
   return Buffer.concat([...localParts, centralBuf, eocd]);
 }
 
-test("parses DOCX headings, paragraphs, tables, headers, footnotes and caches parsed text file", async () => {
+test("parses and caches DOCX but reports when the original file is removed", async () => {
   const dir = await mkdtemp(join(tmpdir(), "orcha-file-parser-docx-"));
   try {
     const docxZip = buildZip([
@@ -117,10 +117,15 @@ test("parses DOCX headings, paragraphs, tables, headers, footnotes and caches pa
     await writeFile(docxPath, docxZip);
 
     const normalized = normalizeLocalFile(docxPath);
-    const prepared = await prepareLocalFileForProvider(normalized, "anthropic", {
+    const storageContext = {
       sessionId: "test-docx",
       parsedDir: join(dir, ".parsed"),
-    });
+    };
+    const prepared = await prepareLocalFileForProvider(
+      normalized,
+      "anthropic",
+      storageContext,
+    );
 
     assert.equal(prepared.mode, "parsed_text");
     assert.equal(prepared.document.kind, "docx");
@@ -134,6 +139,33 @@ test("parses DOCX headings, paragraphs, tables, headers, footnotes and caches pa
 
     const cachedOnDisk = await readFile(prepared.document.parsedFilePath, "utf8");
     assert.ok(cachedOnDisk.includes("Quarterly Report"));
+
+    await rm(docxPath);
+    const replay = await prepareLocalFileForProvider(
+      normalized,
+      "anthropic",
+      storageContext,
+    );
+    assert.equal(replay.mode, "missing");
+    assert.match(replay.text, /report\.docx.*no longer available.*reattach/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("rejects unsupported binary attachments before reading their bytes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "orcha-unsupported-binary-"));
+  try {
+    const pdfPath = join(dir, "report.pdf");
+    await mkdir(pdfPath); // The path exists, but reading it as a file would fail.
+    const content = normalizeLocalFile(pdfPath);
+    await assert.rejects(prepareLocalFileForProvider(content, "deepseek"), {
+      code: "unsupported_content_type",
+    });
+
+    await rm(pdfPath, { recursive: true });
+    const missing = await prepareLocalFileForProvider(content, "deepseek");
+    assert.equal(missing.mode, "missing");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

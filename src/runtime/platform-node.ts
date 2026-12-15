@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
+import { waitUntil } from "@vercel/functions";
 import { syncAmarsiaProject } from "../amarsia/sync.js";
 import { createSessionStore } from "../storage/create-store.js";
 import { NodeFileSessionDataStore } from "../storage/node-session-data-store.js";
@@ -12,6 +13,11 @@ import type { RuntimePlatform } from "./platform.js";
 
 export const nodeRuntimePlatform: RuntimePlatform = {
   randomUUID,
+  scheduleBackgroundTask(task) {
+    if (process.env.VERCEL === "1") {
+      waitUntil(task());
+    }
+  },
   projectRoot(configuration) {
     return resolve(
       configuration.root ??

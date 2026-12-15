@@ -117,9 +117,9 @@ required.
 - `mcp.credentials` (optional): runtime-only values used to resolve
   `${NAME}` placeholders in MCP headers or stdio environment values.
 - `storage.strategy` (optional): `"node-jsonl"` (default), `"sqlite"`, or
-  local-first `"cloud"`. Cloud requires `amarsia.key`, keeps a native local
-  cache, commits appends locally without cloud latency, and delivers durable
-  bounded outbox batches in the background. Await `orcha.close()` before
+  `"cloud"`. Cloud requires `amarsia.key`, merges cloud and local session
+  listings, and restores missing histories on demand. Writes are batched in
+  the background without delaying run results. Await `orcha.close()` before
   reinitializing; close reports any cloud tail that could not be flushed.
 - `storage.directory` (optional): session directory relative to project
   root; defaults to `.orcha/sessions`.

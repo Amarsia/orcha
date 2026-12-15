@@ -1,5 +1,8 @@
 import { OrchaError } from "../errors.js";
-import { prepareLocalFileForProvider } from "../file-parser.js";
+import {
+  hasLocalFileAttachment,
+  prepareLocalFileForProvider,
+} from "../file-parser.js";
 import { resolveProviderStructuredOutput } from "../runtime/structured-output.js";
 import { createProviderTimeout } from "./timeout.js";
 import type {
@@ -516,7 +519,9 @@ async function toGoogleContents(
                 )
               ).flat(),
       };
-      googleUserMessageCache.set(message, converted);
+      if (!hasLocalFileAttachment(message)) {
+        googleUserMessageCache.set(message, converted);
+      }
       contents.push(converted);
       continue;
     }
@@ -596,6 +601,9 @@ async function toGoogleUserParts(
       provider,
       parsedFileContext,
     );
+    if (prepared.mode === "missing") {
+      return [{ text: prepared.text }];
+    }
     if (prepared.mode === "parsed_text") {
       const parts: GooglePart[] = [{ text: prepared.document.formattedText }];
       for (const img of prepared.document.images) {

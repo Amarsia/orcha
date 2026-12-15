@@ -241,8 +241,10 @@ export function normalizeUrlContent(
 
 export async function readLocalFileContent(
   content: LocalFileContent,
+  assertReadable?: () => void,
 ): Promise<LoadedLocalFileContent> {
   if (isInlineBlobUri(content.filePath)) {
+    assertReadable?.();
     const inline = getInlineFileBlob(content.filePath);
     if (inline) {
       return inline;
@@ -274,6 +276,8 @@ export async function readLocalFileContent(
       },
     );
   }
+  // A missing path takes precedence, but reject unsupported files before loading bytes.
+  assertReadable?.();
 
   const cached = localFileCache.get(content.filePath);
   if (

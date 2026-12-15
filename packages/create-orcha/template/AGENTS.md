@@ -25,7 +25,8 @@ event schemas.
 Direct-provider credentials belong in `.env`. Projects using
 `amarsia.inference: true` need only `amarsia.key`; the standalone Orcha CLI
 loads environment files without overriding values already in the process.
-`storage: { strategy: "cloud" }` is local-first and uses the same project key.
+`storage: { strategy: "cloud" }` uses the same project key, lists cloud and
+local sessions together, and restores missing local history on demand.
 Set `telemetry: { otel: true }` to use the application's global OpenTelemetry
 provider, or pass `telemetry: { otel: { endpoint, headers? } }` to send
 privacy-safe run traces directly to an OTLP/HTTP collector. Spans follow the

@@ -8,6 +8,7 @@ import type { SessionDataStore } from "../storage/session-data-store.js";
 
 export interface RuntimePlatform {
   randomUUID(): string;
+  scheduleBackgroundTask?(task: () => Promise<void>): void;
   projectRoot(configuration: OrchaInitConfiguration): string;
   createSessionStore(options: {
     configuration: OrchaInitConfiguration;

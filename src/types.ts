@@ -669,8 +669,28 @@ export interface SessionEvent<TData = Record<string, unknown>> {
   data: TData;
 }
 
+export interface CloudStorageFlushOptions {
+  timeoutMs?: number;
+  sessionId?: string;
+}
+
+export interface SessionStoreReference {
+  sessionId: string;
+  latestSequence?: number;
+}
+
+export interface SessionStoreReadOptions {
+  minimumSequence?: number;
+  refresh?: boolean;
+  /** Read remote history for a listing without adding it to the local cache. */
+  cache?: boolean;
+}
+
 export interface SessionStore {
-  read(sessionId: string): Promise<SessionEvent[]>;
+  read(
+    sessionId: string,
+    options?: SessionStoreReadOptions,
+  ): Promise<SessionEvent[]>;
   /** Reads a bounded contiguous local tail without materializing prior events. */
   readAfterSequence?(
     sessionId: string,
@@ -679,6 +699,8 @@ export interface SessionStore {
   ): Promise<SessionEvent[]>;
   append(sessionId: string, events: SessionEvent[]): Promise<void>;
   listSessionIds(): Promise<string[]>;
+  /** Lists session IDs with known cloud revisions, when available. */
+  listSessionReferences?(): Promise<SessionStoreReference[]>;
   /** Durable cloud delivery checkpoint owned by the local store. */
   getCloudAcknowledgement?(sessionId: string): Promise<number>;
   /** Advances the durable cloud delivery checkpoint for a session. */
@@ -692,7 +714,7 @@ export interface SessionStore {
   readonly cloudStorageLastError?: Error | undefined;
   /** Explicitly reconciles a warm local session with cloud storage. */
   refreshCloudSession?(sessionId: string): Promise<void>;
-  flushCloudStorage?(options?: { timeoutMs?: number }): Promise<void>;
+  flushCloudStorage?(options?: CloudStorageFlushOptions): Promise<void>;
   closeCloudStorage?(options?: { timeoutMs?: number }): Promise<void>;
   subscribe?(
     sessionId: string,

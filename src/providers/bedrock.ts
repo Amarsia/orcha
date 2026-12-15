@@ -14,7 +14,10 @@ import type {
 import { createHash } from "node:crypto";
 import { basename, extname } from "node:path";
 import { OrchaError } from "../errors.js";
-import { prepareLocalFileForProvider } from "../file-parser.js";
+import {
+  hasLocalFileAttachment,
+  prepareLocalFileForProvider,
+} from "../file-parser.js";
 import { importOptionalModule } from "../runtime/optional-module.js";
 import { resolveProviderStructuredOutput } from "../runtime/structured-output.js";
 import type {
@@ -520,7 +523,9 @@ async function toBedrockMessages(
         };
       }
 
-      bedrockMessageCache.set(message, converted);
+      if (!hasLocalFileAttachment(message)) {
+        bedrockMessageCache.set(message, converted);
+      }
       return converted;
     }),
   );
@@ -540,6 +545,9 @@ async function toBedrockUserBlocks(
       "bedrock",
       parsedFileContext,
     );
+    if (prepared.mode === "missing") {
+      return [{ text: prepared.text }];
+    }
     if (prepared.mode === "parsed_text") {
       const blocks: ContentBlock[] = [
         { text: prepared.document.formattedText },

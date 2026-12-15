@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { createAmarsiaInferenceGenerator } from "../dist/amarsia/inference.js";
+import { RuntimeAgent } from "../dist/runtime/agent.js";
 import { CloudSessionStore } from "../dist/storage/cloud.js";
 
 const usage = {
@@ -71,6 +75,50 @@ test("Amarsia inference sends an OpenAI Responses-compatible request", async () 
     });
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("Amarsia inference replays an expired attachment as text without losing the user message", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "orcha-attachment-"));
+  const filePath = join(directory, "logo.png");
+  const originalFetch = globalThis.fetch;
+  const captured = [];
+  globalThis.fetch = async (_url, init) => {
+    captured.push(JSON.parse(init.body).input[0].content);
+    return Response.json({ status: "completed", output_text: "done", usage });
+  };
+  try {
+    await writeFile(filePath, new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+    const generate = createAmarsiaInferenceGenerator({ key: "project-key" });
+    const request = {
+      model: "test",
+      systemPrompt: "Be useful.",
+      messages: [{
+        role: "user",
+        content: [
+          { type: "text", text: "Use my logo." },
+          { type: "file", filePath, mimeType: "image/png" },
+        ],
+      }],
+      tools: [],
+    };
+
+    await generate("openai", {}, request);
+    assert.equal(captured[0][1].type, "input_image");
+    await assert.rejects(generate("deepseek", {}, request), /text-only/);
+
+    await rm(filePath);
+    for (const provider of ["openai", "deepseek"]) {
+      await generate(provider, {}, request);
+      const blocks = captured.at(-1);
+      assert.deepEqual(blocks[0], { type: "input_text", text: "Use my logo." });
+      assert.equal(blocks[1].type, "input_text");
+      assert.match(blocks[1].text, /logo\.png.*no longer available.*reattach/);
+      assert.ok(!blocks[1].text.includes(directory));
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    await rm(directory, { recursive: true, force: true });
   }
 });
 
@@ -208,35 +256,186 @@ test("cloud append returns after the durable local write while offline", async (
   }
 });
 
-test("cloud storage reads local truth and refreshes cloud only when requested", async () => {
+test("cloud storage lists all pages with local dedup and hydrates only when needed", async () => {
   const originalFetch = globalThis.fetch;
   const remote = new Map([
     ["ses_remote", [event(1)]],
     ["ses_both", [event(1), event(2)]],
   ]);
-  globalThis.fetch = createStorageFetch(remote);
+  const requests = [];
+  const storageFetch = createStorageFetch(remote, 1);
+  globalThis.fetch = (input, init) => {
+    requests.push(new URL(input));
+    return storageFetch(input, init);
+  };
   try {
     const local = new MemoryStore();
-    await local.append("ses_local", [event(1)]);
     await local.append("ses_both", [event(1)]);
+    await local.setCloudAcknowledgement("ses_both", 1);
     const cloud = new CloudSessionStore({
       local,
       key: "project-key",
       endpoint: "https://amarsia.test",
       agentName: "support",
     });
+    await cloud.flushCloudStorage();
+    await local.append("ses_local", [event(1)]);
 
     assert.deepEqual(await cloud.read("ses_both"), [event(1)]);
-    assert.deepEqual(await cloud.read("ses_remote"), []);
-    assert.deepEqual(await cloud.listSessionIds(), ["ses_both", "ses_local"]);
-    await cloud.refreshCloudSession("ses_remote");
-    await cloud.refreshCloudSession("ses_both");
+    assert.equal(requests.length, 0);
+    assert.deepEqual(await cloud.listSessionIds(), ["ses_remote", "ses_both", "ses_local"]);
+    assert.deepEqual(requests.map((url) => url.searchParams.get("cursor")), [null, "1"]);
+    assert.ok(requests.every((url) => url.searchParams.get("agent_name") === "support"));
     assert.deepEqual(await cloud.read("ses_remote"), [event(1)]);
+    assert.deepEqual(await local.read("ses_remote"), [event(1)]);
     assert.equal(await local.getCloudAcknowledgement("ses_remote"), 1);
+    assert.deepEqual(await cloud.read("ses_both", { minimumSequence: 2 }), [event(1), event(2)]);
     await cloud.closeCloudStorage({ timeoutMs: 100 });
     assert.deepEqual(await local.read("ses_both"), [event(1), event(2)]);
     assert.equal(await local.getCloudAcknowledgement("ses_both"), 2);
   } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("cloud sessions restore a flushed history on another instance", async () => {
+  const originalFetch = globalThis.fetch;
+  const remote = new Map();
+  globalThis.fetch = createStorageFetch(remote);
+  const createStore = () => new CloudSessionStore({
+    local: new MemoryStore(),
+    key: "project-key",
+    endpoint: "https://amarsia.test",
+    agentName: "support",
+  });
+  const first = createStore();
+  const second = createStore();
+  try {
+    const history = Array.from({ length: 150 }, (_, index) => event(index + 1));
+    await first.append("ses_shared", history);
+    await first.flushCloudStorage();
+    assert.deepEqual(await second.read("ses_shared"), history);
+    await second.append("ses_shared", [event(151)]);
+    await second.flushCloudStorage();
+    assert.deepEqual(await first.read("ses_shared"), history);
+    assert.deepEqual(await first.read("ses_shared", { refresh: true }), [...history, event(151)]);
+    assert.deepEqual(await second.read("ses_missing"), []);
+  } finally {
+    try {
+      await Promise.all([first.closeCloudStorage(), second.closeCloudStorage()]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+});
+
+test("cloud agent runs and resumes register background session sync", { timeout: 5_000 }, async () => {
+  const originalFetch = globalThis.fetch;
+  const remote = new Map();
+  const storageFetch = createStorageFetch(remote);
+  let markCompletionQueued;
+  let releaseCompletion;
+  const completionQueued = new Promise((resolve) => { markCompletionQueued = resolve; });
+  const completionGate = new Promise((resolve) => { releaseCompletion = resolve; });
+  globalThis.fetch = async (input, init) => {
+    if (init?.method === "POST") {
+      if (new URL(input).pathname.includes("/ses_unrelated/")) {
+        return new Response(null, { status: 422 });
+      }
+      if (JSON.parse(init.body).events.some((item) => item.type === "run.completed")) {
+        markCompletionQueued();
+        await completionGate;
+      }
+    }
+    return storageFetch(input, init);
+  };
+  const createStore = (local) => new CloudSessionStore({
+    local,
+    key: "project-key",
+    agentName: "support",
+  });
+  const store = createStore(new MemoryStore());
+  const coldLocal = new MemoryStore();
+  const coldStore = createStore(coldLocal);
+  const backgroundTasks = [];
+  const createAgent = (store) => new RuntimeAgent({
+    manifest: {
+      key: "support",
+      name: "support",
+      provider: "openai",
+      model: "test-model",
+      systemPrompt: "Be useful.",
+      outputType: "text",
+    },
+    configuration: {
+      providers: { openai: {} },
+      storage: { strategy: "cloud" },
+    },
+    activeSessions: new Set(),
+    store,
+    scheduleBackgroundTask: (task) => { backgroundTasks.push(task()); },
+    generateProviderResponse: async (_provider, _configuration, request) => {
+      request.publishOutput("hello");
+      return {
+        output: "hello",
+        stopReason: "end_turn",
+        content: [{ type: "text", text: "hello" }],
+        toolCalls: [],
+        usage: { inputTokens: 1, outputTokens: 1 },
+      };
+    },
+  });
+  try {
+    await store.append("ses_unrelated", [event(1)]);
+    const execution = createAgent(store).run({
+      content: "Hello",
+      metadata: { workspaceId: "1" },
+    });
+    assert.equal(backgroundTasks.length, 1);
+    const reader = execution.stream.getReader();
+    assert.equal((await reader.read()).value.status, "streaming");
+
+    await completionQueued;
+    assert.equal((await execution.result).status, "completed");
+    assert.equal((await reader.read()).value.status, "completed");
+    assert.equal((await reader.read()).done, true);
+    assert.ok(!remote.get(execution.sessionId)?.some((item) => item.type === "run.completed"));
+
+    releaseCompletion();
+    await backgroundTasks[0];
+    assert.ok(remote.get(execution.sessionId).some((item) => item.type === "run.completed"));
+
+    await coldStore.flushCloudStorage();
+    const localOnly = "ses_local_only";
+    await coldLocal.append(localOnly, [{
+      ...event(1),
+      type: "session.created",
+      data: { sessionId: localOnly, agent: "support", metadata: { workspaceId: "2" } },
+    }]);
+    const coldAgent = createAgent(coldStore);
+    const listed = await coldAgent.list({ metadata: { workspaceId: "1" } });
+    assert.deepEqual(listed.items.map((item) => item.sessionId), [execution.sessionId]);
+    assert.equal(listed.total, 1);
+    assert.deepEqual(
+      (await coldAgent.list()).items.map((item) => item.sessionId).sort(),
+      [execution.sessionId, localOnly].sort(),
+    );
+    assert.deepEqual(await coldLocal.read(execution.sessionId), []);
+    assert.equal((await coldAgent.get(execution.sessionId)).sessionId, execution.sessionId);
+    assert.ok((await coldLocal.read(execution.sessionId)).length > 0);
+
+    const resumed = coldAgent.resume(execution.sessionId, "Continue");
+    assert.equal(backgroundTasks.length, 2);
+    assert.equal((await resumed.result).status, "completed");
+    await backgroundTasks[1];
+    assert.equal(
+      remote.get(execution.sessionId).filter((item) => item.type === "run.completed").length,
+      2,
+    );
+    reader.releaseLock();
+  } finally {
+    releaseCompletion();
+    await Promise.allSettled([store.closeCloudStorage(), coldStore.closeCloudStorage()]);
     globalThis.fetch = originalFetch;
   }
 });
@@ -501,7 +700,7 @@ test("explicit cloud refresh surfaces permanent authentication failures", async 
       endpoint: "https://amarsia.test",
       agentName: "support",
     });
-    assert.deepEqual(await cloud.listSessionIds(), []);
+    await assert.rejects(cloud.listSessionIds(), /HTTP 401: Project key is invalid/);
     await assert.rejects(
       cloud.refreshCloudSession("ses_remote"),
       (error) =>
@@ -561,12 +760,20 @@ class MemoryStore {
   }
 }
 
-function createStorageFetch(remote) {
+function createStorageFetch(remote, listPageSize = 100) {
   return async (input, init = {}) => {
     const url = new URL(input);
     if (url.pathname.endsWith("/sessions")) {
+      const start = Number(url.searchParams.get("cursor") ?? 0);
+      const items = [...remote].slice(start, start + listPageSize);
       return Response.json({
-        sessions: [...remote.keys()].map((session_id) => ({ session_id })),
+        items: items.map(([session_id, events]) => ({
+          session_id,
+          latest_sequence: events.at(-1)?.sequence ?? 0,
+        })),
+        next_cursor: start + items.length < remote.size
+          ? String(start + items.length)
+          : null,
       });
     }
     const sessionId = decodeURIComponent(
@@ -587,7 +794,9 @@ function createStorageFetch(remote) {
       url.searchParams.get("after_sequence") ?? "0",
     );
     return Response.json({
-      events: events.filter((item) => item.sequence > afterSequence),
+      events: events
+        .filter((item) => item.sequence > afterSequence)
+        .slice(0, Number(url.searchParams.get("limit") ?? 200)),
       latest_sequence: events.at(-1)?.sequence ?? 0,
     });
   };

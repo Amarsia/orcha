@@ -336,10 +336,11 @@ export function withRunTelemetry(options: {
     get cloudStorageLastError() {
       return store.cloudStorageLastError;
     },
-    read: (sessionId) => store.read(sessionId),
+    read: (sessionId, options) => store.read(sessionId, options),
     readAfterSequence:
       store.readAfterSequence?.bind(store),
     listSessionIds: () => store.listSessionIds(),
+    listSessionReferences: store.listSessionReferences?.bind(store),
     getCloudAcknowledgement:
       store.getCloudAcknowledgement?.bind(store),
     setCloudAcknowledgement:

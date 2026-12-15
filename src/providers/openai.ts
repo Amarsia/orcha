@@ -1,5 +1,8 @@
 import { createProviderHttpError, OrchaError } from "../errors.js";
-import { prepareLocalFileForProvider } from "../file-parser.js";
+import {
+  hasLocalFileAttachment,
+  prepareLocalFileForProvider,
+} from "../file-parser.js";
 import { resolveProviderStructuredOutput } from "../runtime/structured-output.js";
 import type {
   MessageContent,
@@ -254,7 +257,9 @@ async function toOpenAIInput(
         }
       }
 
-      openAIMessageCache.set(message, converted);
+      if (!hasLocalFileAttachment(message)) {
+        openAIMessageCache.set(message, converted);
+      }
       return converted;
     }),
   );
@@ -274,6 +279,9 @@ async function toOpenAIUserContent(
       "openai",
       parsedFileContext,
     );
+    if (prepared.mode === "missing") {
+      return [{ type: "input_text", text: prepared.text }];
+    }
     if (prepared.mode === "parsed_text") {
       const blocks: unknown[] = [
         {
