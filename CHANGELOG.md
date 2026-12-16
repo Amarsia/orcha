@@ -1,5 +1,11 @@
 # orchajs
 
+## 1.3.1
+
+### Patch Changes
+
+- [#185](https://github.com/Amarsia/orcha/pull/185) [`40440dc`](https://github.com/Amarsia/orcha/commit/40440dc09df2627b4f6a83d2bfd6ce217cc48db2) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Bundle the Vercel background scheduler in the Node builds so installing Orcha no longer pulls in `@vercel/functions`. Vercel cloud session sync remains automatic, with no changes to `run()` or `resume()`.
+
 ## 1.3.0
 
 ### Minor Changes
