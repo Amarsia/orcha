@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
-import { waitUntil } from "@vercel/functions";
 import { syncAmarsiaProject } from "../amarsia/sync.js";
 import { createSessionStore } from "../storage/create-store.js";
 import { NodeFileSessionDataStore } from "../storage/node-session-data-store.js";
@@ -10,6 +9,7 @@ import {
   createCloudSessionStore,
 } from "./optional-features.js";
 import type { RuntimePlatform } from "./platform.js";
+import { waitUntil } from "./vercel-wait-until.js";
 
 export const nodeRuntimePlatform: RuntimePlatform = {
   randomUUID,

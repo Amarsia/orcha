@@ -126,6 +126,36 @@ try {
   await writeFile(packagePath, initialManifest);
   npm(["install", "--omit=dev", "--install-strategy=nested", "--no-audit", "--no-fund"]);
 
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { createRequire } from "node:module";
+    import { orcha } from "orchajs";
+    import { nodeRuntimePlatform as esm } from "./node_modules/orchajs/dist/runtime/platform-node.js";
+    import cjs from "./node_modules/orchajs/dist-cjs/runtime/platform-node.js";
+
+    const require = createRequire(import.meta.url);
+    const requireFromOrcha = createRequire(require.resolve("orchajs"));
+    assert.throws(() => requireFromOrcha.resolve("@vercel/functions"), {
+      code: "MODULE_NOT_FOUND",
+    });
+    assert.equal(typeof orcha.init, "function");
+    assert.equal(typeof require("orchajs").orcha.init, "function");
+
+    const scheduled = [];
+    globalThis[Symbol.for("@vercel/request-context")] = {
+      get: () => ({ waitUntil: (task) => scheduled.push(task) }),
+    };
+    for (const platform of [esm, cjs.nodeRuntimePlatform]) {
+      const task = Promise.resolve();
+      delete process.env.VERCEL;
+      platform.scheduleBackgroundTask(() => assert.fail("Non-Vercel runtime scheduled a task"));
+      process.env.VERCEL = "1";
+      platform.scheduleBackgroundTask(() => task);
+      assert.equal(scheduled.shift(), task);
+      assert.equal(scheduled.length, 0);
+    }
+  `], { cwd: projectRoot, env, stdio: "inherit" });
+
   await mkdir(join(projectRoot, "orcha/assistant"), { recursive: true });
   const files = {
     ".env": "ORCHA_PACKED_INSTALL_TEST_KEY=test-key\n",

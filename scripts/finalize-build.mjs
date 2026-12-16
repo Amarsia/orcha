@@ -1,12 +1,39 @@
-import { chmod, readFile, readdir } from "node:fs/promises";
+import { chmod, copyFile, readFile, readdir } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const distDirectory = resolve(root, "dist");
 
 await chmod(resolve(distDirectory, "bin.js"), 0o755);
 await verifyDeclarationCompatibility(distDirectory);
+await bundleVercelScheduler();
+
+async function bundleVercelScheduler() {
+  const adapter = "runtime/vercel-wait-until";
+  const entryPoint = resolve(root, `src/${adapter}.ts`);
+  const require = createRequire(import.meta.url);
+  const vercelPackage = dirname(require.resolve("@vercel/functions"));
+
+  await Promise.all([
+    ...[["dist", "esm"], ["dist-cjs", "cjs"]].map(([directory, format]) =>
+      build({
+        entryPoints: [entryPoint],
+        outfile: resolve(root, directory, `${adapter}.js`),
+        bundle: true,
+        format,
+        platform: "node",
+        target: "node18",
+      }),
+    ),
+    copyFile(
+      resolve(vercelPackage, "LICENSE"),
+      resolve(distDirectory, "LICENSE.vercel-functions"),
+    ),
+  ]);
+}
 
 async function verifyDeclarationCompatibility(directory) {
   const declarationFiles = await collectDeclarationFiles(directory);

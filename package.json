@@ -204,6 +204,7 @@
     "@types/node": "18.19.130",
     "@types/react": "^18.3.24",
     "@types/react-dom": "^18.3.7",
+    "@vercel/functions": "^2.2.13",
     "@xyflow/react": "^12.11.6",
     "baseui": "^16.1.1",
     "better-sqlite3": "11.10.0",
@@ -229,7 +230,6 @@
     }
   },
   "dependencies": {
-    "@opentelemetry/api": "^1.10.0",
-    "@vercel/functions": "^2.2.13"
+    "@opentelemetry/api": "^1.10.0"
   }
 }
