@@ -335,6 +335,24 @@ function compileAgent(
       { integer: true, minimum: 1 },
     );
     if (
+      configuration.runLimits !== undefined &&
+      (!configuration.runLimits ||
+        typeof configuration.runLimits !== "object" ||
+        Array.isArray(configuration.runLimits))
+    ) {
+      throw new Error(`Agent "${name}" runLimits must be an object.`);
+    }
+    validateNumber(name, "runLimits.maxActionRounds", configuration.runLimits?.maxActionRounds, {
+      integer: true,
+      minimum: 0,
+      maximum: Number.MAX_SAFE_INTEGER - 1,
+    });
+    validateNumber(name, "runLimits.maxTurns", configuration.runLimits?.maxTurns, {
+      integer: true,
+      minimum: 1,
+      maximum: Number.MAX_SAFE_INTEGER,
+    });
+    if (
       configuration.context !== undefined &&
       (!configuration.context ||
         typeof configuration.context !== "object" ||
@@ -428,6 +446,9 @@ function compileAgent(
       subagentPolicy: configuration.subagents
         ? Object.freeze({ ...configuration.subagents })
         : undefined,
+      ...(configuration.runLimits
+        ? { runLimits: Object.freeze({ ...configuration.runLimits }) }
+        : {}),
       ...(configuration.context
         ? { context: Object.freeze({ ...configuration.context }) }
         : {}),

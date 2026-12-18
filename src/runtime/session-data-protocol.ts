@@ -622,18 +622,8 @@ export async function executeSessionStorageTool(
             : typeof args.path === "string" && args.path.trim()
               ? args.path.trim()
               : undefined;
-        const offset =
-          typeof args.offset === "number" &&
-          Number.isInteger(args.offset) &&
-          args.offset >= 0
-            ? args.offset
-            : undefined;
-        const limit =
-          typeof args.limit === "number" &&
-          Number.isInteger(args.limit) &&
-          args.limit >= 1
-            ? args.limit
-            : undefined;
+        const offset = readPaginationArg(args.offset, "offset", 0);
+        const limit = readPaginationArg(args.limit, "limit", 1);
 
         const baseRef = splitStorageReference(rawKey);
         const refPath = explicitPointer
@@ -653,7 +643,9 @@ export async function executeSessionStorageTool(
           return {
             isError: true,
             output: {
+              code: "session_ref_not_found",
               error: `Session workspace reference "${refPath}" not found.`,
+              hint: `Check the URI with ${SESSION_LIST_TOOL}. If the key exists, check the exact field path and array index before retrying.`,
             },
           };
         }
@@ -748,6 +740,7 @@ function formatReadResult(
       offset: start,
       returnedItems: slice.length,
       truncated,
+      ...(truncated && slice.length > 0 ? { nextOffset: start + slice.length } : {}),
       value: slice,
     };
   }
@@ -768,6 +761,7 @@ function formatReadResult(
       offset: start,
       returnedLength: slice.length,
       truncated: start + slice.length < value.length,
+      ...(start + slice.length < value.length ? { nextOffset: start + slice.length } : {}),
       value: slice,
     };
   }
@@ -819,6 +813,18 @@ function requiredStringArg(value: unknown, field: string): string {
     throw new Error(`Expected non-empty string for "${field}".`);
   }
   return value.trim();
+}
+
+function readPaginationArg(
+  value: unknown,
+  field: "offset" | "limit",
+  minimum: number,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
+    throw new Error(`"${field}" must be an integer of at least ${minimum}. Correct it before retrying ${SESSION_READ_TOOL}.`);
+  }
+  return value;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

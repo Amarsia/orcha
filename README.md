@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/Amarsia/orcha/main/assets/orcha-banner.png" alt="OrchaJS — An agent is a folder. Works on top of your existing JS app." width="100%" />
+<img src="https://raw.githubusercontent.com/Amarsia/orcha/main/assets/orcha-banner.png" alt="OrchaJS — Build AI agents in TypeScript and JavaScript. An agent is a folder." width="100%" />
 
 <br />
 <br />
@@ -270,6 +270,24 @@ npx orchajs migrate-storage --to sqlite        # Migrate JSONL sessions ↔ SQLi
 ```
 
 ---
+
+## Per-run limits
+
+Set `runLimits` in an agent's `index.json` when a single run needs more room:
+
+```json
+{
+  "runLimits": {
+    "maxActionRounds": 50,
+    "maxTurns": 100
+  }
+}
+```
+
+- `maxActionRounds` defaults to **20**. A batch of tool calls counts once if it includes an action, subagent, skill, or other non-storage tool. A batch that only uses session storage doesn't count.
+- `maxTurns` defaults to **64**, or `maxActionRounds + 1` if higher. It counts the main model turns in this run, including storage turns and the final answer. The last turn has no tools so the model can finish with the results it has.
+
+A new run starts with a fresh budget. Resuming with client tool results continues the same run and keeps the budget already spent.
 
 ## Complete documentation
 

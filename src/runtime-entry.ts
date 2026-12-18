@@ -50,6 +50,7 @@ export type {
   AgentContentInput,
   AgentInput,
   AgentRegistration,
+  AgentRunLimits,
   AgentRuntime,
   ClientCapability,
   ClientToolCall,
