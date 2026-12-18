@@ -1,5 +1,13 @@
 # orchajs
 
+## 1.4.0
+
+### Minor Changes
+
+- [#187](https://github.com/Amarsia/orcha/pull/187) [`f39a787`](https://github.com/Amarsia/orcha/commit/f39a787fd652f7ca6a9e6ed846436881850ea0a4) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Add per-agent `runLimits.maxActionRounds` and `runLimits.maxTurns` settings. Storage-only turns no longer spend the action budget, and resuming a pending client action preserves both budgets. The runtime explains when actions are unavailable and reserves the final model turn for an answer without tools.
+
+  Avoid sending unchanged session reads again while their full results are still in recent model context, and give the model clearer feedback on missing references and pagination.
+
 ## 1.3.1
 
 ### Patch Changes
