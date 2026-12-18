@@ -117,6 +117,7 @@ import {
   SESSION_DATA_INLINE_STORE_BYTES,
   SESSION_DATA_OFFLOAD_BYTES,
   SESSION_DATA_SUBAGENT_INLINE_STORE_BYTES,
+  SESSION_READ_TOOL,
   SESSION_STORAGE_TOOL_NAMES,
   sessionStorageToolDefinitions,
   withSessionRefSchema,
@@ -130,7 +131,13 @@ interface PendingClientActions {
   capabilities: string[];
   localResults: ProviderToolResult[];
   toolCallOrder: string[];
+  runProgress?: RunProgress;
   resolvedResults?: ToolResult[];
+}
+
+interface RunProgress {
+  actionRounds: number;
+  modelTurns: number;
 }
 
 export interface RuntimeSessionControl {
@@ -142,7 +149,9 @@ const LOAD_SKILL_TOOL_NAME = "load_skill";
 const RUN_AGENT_TOOL_NAME = "run_agent";
 const RESUME_AGENT_TOOL_NAME = "resume_agent";
 const INSPECT_AGENT_TOOL_NAME = "inspect_agent";
-const MAX_ACTION_ROUNDS = 20;
+const DEFAULT_ACTION_ROUNDS = 20;
+const DEFAULT_MODEL_TURNS = 64;
+const EMPTY_RUN_PROGRESS: RunProgress = { actionRounds: 0, modelTurns: 0 };
 const SUBAGENT_TOOL_NAMES = new Set([
   RUN_AGENT_TOOL_NAME,
   RESUME_AGENT_TOOL_NAME,
@@ -1362,7 +1371,7 @@ export class RuntimeAgent implements AgentRuntime {
         capabilities,
         [...sessionEvents, ...runEvents],
         variables,
-        0,
+        EMPTY_RUN_PROGRESS,
         publishOutput,
         publishSnapshot,
         dataHandle,
@@ -1537,7 +1546,7 @@ export class RuntimeAgent implements AgentRuntime {
         pending.capabilities,
         updatedEvents,
         sessionVariables(events),
-        0,
+        pending.runProgress ?? EMPTY_RUN_PROGRESS,
         publishOutput,
         publishSnapshot,
         dataHandle,
@@ -1552,7 +1561,7 @@ export class RuntimeAgent implements AgentRuntime {
     capabilities: string[],
     previousEvents: SessionEvent[],
     variables: Record<string, string>,
-    toolRound = 0,
+    progress = EMPTY_RUN_PROGRESS,
     publishOutput?: OutputSnapshotPublisher<unknown>,
     publishSnapshot?: ExecutionSnapshotPublisher<unknown>,
     dataHandle: SessionDataHandle = (() => {
@@ -1568,6 +1577,14 @@ export class RuntimeAgent implements AgentRuntime {
     finalRefRetries = 0,
     overflowRecovered = false,
   ): Promise<RunResult> {
+    const actionLimit =
+      this.#manifest.runLimits?.maxActionRounds ?? DEFAULT_ACTION_ROUNDS;
+    const modelLimit =
+      this.#manifest.runLimits?.maxTurns ??
+      Math.max(DEFAULT_MODEL_TURNS, actionLimit + 1);
+    const modelTurn = progress.modelTurns + 1;
+    const finalTurn = modelTurn === modelLimit;
+    const actionLimitReached = progress.actionRounds >= actionLimit;
     try {
       const controlResult = await this.#applyRequestedControl(
         sessionId,
@@ -1577,9 +1594,13 @@ export class RuntimeAgent implements AgentRuntime {
       if (controlResult) {
         return controlResult;
       }
-      if (toolRound >= MAX_ACTION_ROUNDS) {
-        throw new Error(
-          `Agent exceeded the maximum of ${MAX_ACTION_ROUNDS} action rounds.`,
+      if (modelTurn > modelLimit) {
+        throw new OrchaError(
+          "execution_failed",
+          `The run used all ${modelLimit} model turns without a final answer.`,
+          {
+            details: { reason: "model_turn_limit", modelTurns: progress.modelTurns, modelLimit },
+          },
         );
       }
       const provider = this.#configuration.providers[this.#manifest.provider];
@@ -1628,7 +1649,7 @@ export class RuntimeAgent implements AgentRuntime {
         Object.keys(this.#subagents).length > 0,
         sessionStorageEnabled,
       );
-      const providerTools: ProviderToolDefinition[] = availableToolNames.map(
+      let providerTools: ProviderToolDefinition[] = availableToolNames.map(
         (name) => {
           const action = this.#manifest.actions[name];
           return {
@@ -1676,13 +1697,20 @@ export class RuntimeAgent implements AgentRuntime {
       if (historySearchEnabled) {
         providerTools.push(sessionHistorySearchToolDefinition());
       }
+      if (finalTurn) {
+        providerTools = [];
+      } else if (actionLimitReached) {
+        providerTools = providerTools.filter((tool) =>
+          SESSION_STORAGE_TOOL_NAMES.has(tool.name),
+        );
+      }
       const providerOutputSchema =
         sessionStorageEnabled &&
         this.#manifest.outputType === "json" &&
         this.#manifest.outputSchema
           ? withSessionRefSchema(this.#manifest.outputSchema)
           : this.#manifest.outputSchema;
-      const systemPrompt = buildSystemPrompt(
+      const baseSystemPrompt = buildSystemPrompt(
         this.#manifest,
         previousEvents,
         variables,
@@ -1690,6 +1718,14 @@ export class RuntimeAgent implements AgentRuntime {
         mcpTools,
         sessionStorageEnabled,
       );
+      const limitInstruction = finalTurn
+        ? `This is the final model turn for this run (${modelTurn} of ${modelLimit}). No tools are available. Answer now using the information already available and the requested output format. Do not invent missing results.`
+        : actionLimitReached
+          ? `This run has used all ${actionLimit} action rounds. Actions, subagents, and skills are no longer available. Use session storage only if necessary, then return your answer with the information available. Do not invent missing results.`
+          : undefined;
+      const systemPrompt = limitInstruction
+        ? `${baseSystemPrompt}\n\n## Run limits\n${limitInstruction}`
+        : baseSystemPrompt;
       const contextDeps = this.#buildContextDeps(
         sessionId,
         writer,
@@ -1708,12 +1744,15 @@ export class RuntimeAgent implements AgentRuntime {
         previousEvents = preCallContext.events;
         messages = preCallContext.messages;
         if (
+          !finalTurn &&
+          !actionLimitReached &&
           !historySearchEnabled &&
           hasSummarizedContext(previousEvents)
         ) {
           providerTools.push(sessionHistorySearchToolDefinition());
         }
         if (
+          !finalTurn &&
           !sessionStorageEnabled &&
           Object.keys(preCallContext.compaction?.stubbedToolCalls ?? {})
             .length > 0
@@ -1853,7 +1892,7 @@ export class RuntimeAgent implements AgentRuntime {
             details,
           });
         }
-        if (!overflowRecovered && isContextOverflowError(error)) {
+        if (!finalTurn && !overflowRecovered && isContextOverflowError(error)) {
           const recovered = await recoverFromContextOverflow(
             previousEvents,
             messages,
@@ -1868,7 +1907,7 @@ export class RuntimeAgent implements AgentRuntime {
               capabilities,
               recovered.events,
               variables,
-              toolRound,
+              { ...progress, modelTurns: modelTurn },
               publishOutput,
               publishSnapshot,
               dataHandle,
@@ -1981,6 +2020,24 @@ export class RuntimeAgent implements AgentRuntime {
       }
 
       if (response.toolCalls.length > 0) {
+        if (finalTurn) {
+          await this.#store.append(sessionId, [assistantEvent]);
+          const error = {
+            code: "execution_failed" as const,
+            message: `The run used all ${modelLimit} model turns and requested tools instead of returning a final answer.`,
+            retryable: false,
+            details: { reason: "model_turn_limit", modelTurns: modelTurn, modelLimit },
+          };
+          await this.#store.append(sessionId, [
+            writer.create("run.failed", {
+              status: "failed",
+              durationMs: elapsedRunDuration(previousEvents, writer.run),
+              usage,
+              error,
+            }),
+          ]);
+          return failure(sessionId, error.code, error.message, { details: error.details });
+        }
         const effectiveStorageEnabled =
           sessionStorageEnabled ||
           providerTools.some((tool) => SESSION_STORAGE_TOOL_NAMES.has(tool.name));
@@ -1996,7 +2053,14 @@ export class RuntimeAgent implements AgentRuntime {
           effectiveStorageEnabled,
           providerTools.map((tool) => tool.name),
           effectiveHistorySearchEnabled,
+          actionLimitReached ? actionLimit : undefined,
         );
+        const nextProgress: RunProgress = {
+          actionRounds: progress.actionRounds + Number(
+            validCalls.some((call) => !SESSION_STORAGE_TOOL_NAMES.has(call.name)),
+          ),
+          modelTurns: modelTurn,
+        };
         const skillCalls = validCalls.filter(
           (call) => call.name === LOAD_SKILL_TOOL_NAME,
         );
@@ -2029,6 +2093,9 @@ export class RuntimeAgent implements AgentRuntime {
         const eventRefFallback = buildSessionEventRefFallback(previousEvents);
 
         const storageResults: ProviderToolResult[] = [];
+        const recentReads = storageCalls.some((call) => call.name === SESSION_READ_TOOL)
+          ? recentSessionReads(messages)
+          : [];
         for (const call of storageCalls) {
           const res = await executeSessionStorageTool(
             call.name,
@@ -2036,11 +2103,16 @@ export class RuntimeAgent implements AgentRuntime {
             dataHandle,
             eventRefFallback,
           );
-          storageResults.push({
+          const result: ProviderToolResult = {
             callId: call.callId,
             output: res.output,
             ...(res.isError ? { isError: true } : {}),
-          });
+          };
+          storageResults.push(
+            call.name === SESSION_READ_TOOL
+              ? reuseSessionRead(result, recentReads)
+              : result,
+          );
         }
         const historySearchResults: ProviderToolResult[] = [];
         if (historySearchCalls.length > 0) {
@@ -2132,6 +2204,7 @@ export class RuntimeAgent implements AgentRuntime {
               calls: clientCalls,
               localResults: combinedLocalResults,
               toolCallOrder: response.toolCalls.map((call) => call.callId),
+              runProgress: nextProgress,
             }),
             writer.create("run.paused", {
               status: "waiting_for_client_action",
@@ -2186,7 +2259,7 @@ export class RuntimeAgent implements AgentRuntime {
           capabilities,
           nextEvents,
           variables,
-          toolRound + 1,
+          nextProgress,
           publishOutput,
           publishSnapshot,
           dataHandle,
@@ -2226,7 +2299,7 @@ export class RuntimeAgent implements AgentRuntime {
             publishOutput?.(hydrated);
           }
         } catch (error) {
-          if (finalRefRetries < 1 && toolRound + 1 < MAX_ACTION_ROUNDS) {
+          if (finalRefRetries < 1 && !finalTurn) {
             const detail =
               error instanceof Error ? error.message : String(error);
             const correctionText = `Your JSON response could not be finalized because a session reference failed hydration or schema validation: ${detail}\nKeep using \`{ "ref": "session://..." }\` references (do NOT inline large arrays or objects). If a stored entry is an object wrapping an array or sub-field, append the JSON Pointer such as \`#/records\` or \`#/holdings\` and return the corrected JSON matching the schema.`;
@@ -2250,7 +2323,7 @@ export class RuntimeAgent implements AgentRuntime {
               capabilities,
               [...previousEvents, assistantEvent, retryUserEvent],
               variables,
-              toolRound + 1,
+              { ...progress, modelTurns: modelTurn },
               publishOutput,
               publishSnapshot,
               dataHandle,
@@ -2325,7 +2398,8 @@ export class RuntimeAgent implements AgentRuntime {
                 agent: this.#agentKey,
                 provider: this.#manifest.provider,
                 model: this.#manifest.model,
-                toolRound,
+                actionRounds: progress.actionRounds,
+                modelTurns: modelTurn,
                 ...runtimeError.details,
               },
             };
@@ -3408,6 +3482,7 @@ export class RuntimeAgent implements AgentRuntime {
     sessionStorageEnabled = false,
     availableToolNames: string[] = [],
     historySearchEnabled = false,
+    exhaustedActionLimit?: number,
   ): {
     validCalls: ProviderResponse["toolCalls"];
     unknownResults: ProviderToolResult[];
@@ -3419,6 +3494,20 @@ export class RuntimeAgent implements AgentRuntime {
     const unknownResults: ProviderToolResult[] = [];
 
     for (const call of response.toolCalls) {
+      if (
+        exhaustedActionLimit !== undefined &&
+        !SESSION_STORAGE_TOOL_NAMES.has(call.name)
+      ) {
+        unknownResults.push({
+          callId: call.callId,
+          isError: true,
+          output: {
+            code: "action_round_limit",
+            error: `Tool "${call.name}" did not run. This run has used all ${exhaustedActionLimit} action rounds. Use available session storage tools or return your final answer.`,
+          },
+        });
+        continue;
+      }
       const action = (this.#manifest.actions ?? {})[call.name];
       const isValid =
         (call.name === LOAD_SKILL_TOOL_NAME && hasSkills) ||
@@ -3707,6 +3796,7 @@ function getPendingClientActions(
           (callId): callId is string => typeof callId === "string",
         )
       : calls.map((call) => call.callId),
+    runProgress: readRunProgress(requested.data.runProgress),
     resolvedResults: parseToolResults(resolved?.data.results),
   };
 }
@@ -5854,6 +5944,61 @@ function subagentToolOutput(event: SessionEvent): Record<string, unknown> {
     ...(clientToolCalls !== undefined ? { clientToolCalls } : {}),
     ...(error !== undefined ? { error } : {}),
     reused: true,
+  };
+}
+
+function readRunProgress(value: unknown): RunProgress | undefined {
+  if (!isRecord(value)) return undefined;
+  const { actionRounds, modelTurns } = value;
+  if (
+    typeof actionRounds !== "number" || !Number.isSafeInteger(actionRounds) ||
+    typeof modelTurns !== "number" || !Number.isSafeInteger(modelTurns) ||
+    actionRounds < 0 || modelTurns < actionRounds
+  ) return undefined;
+  return { actionRounds, modelTurns };
+}
+
+function recentSessionReads(messages: ProviderMessage[]): ProviderToolResult[] {
+  const recent = messages.slice(-8);
+  const reads: ProviderToolResult[] = [];
+  for (let index = 1; index < recent.length; index += 1) {
+    const calls = recent[index - 1];
+    const results = recent[index];
+    if (calls.role !== "assistant" || results.role !== "tool") continue;
+    const readIds = new Set(calls.content.flatMap((block) =>
+      block.type === "tool_call" && block.name === SESSION_READ_TOOL ? [block.callId] : [],
+    ));
+    reads.push(...results.results.filter((result) => readIds.has(result.callId)));
+  }
+  return reads;
+}
+
+function reuseSessionRead(
+  result: ProviderToolResult,
+  recent: ProviderToolResult[],
+): ProviderToolResult {
+  const output = result.output;
+  if (result.isError || !isRecord(output) || !("value" in output)) return result;
+  // Compare the actual page after reading: writes, changed offsets and
+  // compaction must not suppress a result the model hasn't seen.
+  const serialized = stableStringify(output);
+  const original = recent.find((prior) =>
+    !prior.isError && isRecord(prior.output) && "value" in prior.output &&
+    stableStringify(prior.output) === serialized,
+  );
+  if (!original) {
+    recent.push(result);
+    return result;
+  }
+  const { value: _value, ...metadata } = output;
+  return {
+    callId: result.callId,
+    output: {
+      ...metadata,
+      alreadyRead: true,
+      previousCallId: original.callId,
+      hint: "This unchanged data is in the earlier tool result. Use it, or request a different pointer or page. To pass the stored value onward without copying it, use a session ref.",
+    },
   };
 }
 

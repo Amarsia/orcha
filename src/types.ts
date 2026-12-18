@@ -295,6 +295,13 @@ export interface SubagentConfiguration {
   maxPerRun?: number;
 }
 
+export interface AgentRunLimits {
+  /** Tool turns that do work beyond session storage. Defaults to 20. */
+  maxActionRounds?: number;
+  /** Main model turns in one run, including its final answer. Defaults to at least 64. */
+  maxTurns?: number;
+}
+
 export interface AgentConfiguration {
   name: string;
   description?: string;
@@ -306,6 +313,7 @@ export interface AgentConfiguration {
   outputType?: "text" | "json" | "image" | "audio";
   outputSchema?: Record<string, unknown>;
   subagents?: SubagentConfiguration;
+  runLimits?: AgentRunLimits;
   context?: ContextManagementConfiguration;
 }
 
