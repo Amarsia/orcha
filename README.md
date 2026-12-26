@@ -233,9 +233,9 @@ if (result.status === "completed") {
 
 1. **Always load `.env` in your app entrypoint.** Standalone CLI commands (`npx orchajs run/test/playground`) load `.env` automatically, **the library does not**. In Node.js apps, import `"dotenv/config"` (or run `node --env-file=.env`) **before** importing `./orcha/index.js`.
 2. **Always import `./orcha/index.js` before calling `orcha.<agentName>`.** Import `{ orcha }` from `"orchajs"` and your registry file once at app startup. Never invent path-based calls like `orcha.run("./agent")`.
-3. **Ensure compiler devDependencies exist in manual installs.** `npx orchajs init` installs `esbuild`, `chokidar`, and `dotenv` automatically. If you ran `npm install orchajs` manually, also run:
+3. **Ensure compiler tools exist in manual installs.** `npx orchajs init` adds `esbuild`, `chokidar`, and `dotenv` to your app `dependencies`. If you ran `npm install orchajs` manually, also run:
    ```bash
-   npm install --save-dev esbuild chokidar dotenv
+   npm install esbuild chokidar dotenv
    ```
 4. **CommonJS projects work too:**
    ```js

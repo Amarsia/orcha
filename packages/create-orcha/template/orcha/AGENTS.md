@@ -256,6 +256,16 @@ Agent `index.json` fields:
   audio are reserved but not implemented.
 - `outputSchema` (required for JSON output): JSON Schema used for provider
   structured output and final validation.
+- `runLimits.maxActionRounds` (optional): non-negative integer. Defaults to
+  20. A tool batch counts once when it includes an action, subagent, skill, or
+  other non-storage tool. Storage-only batches do not count.
+- `runLimits.maxTurns` (optional): positive integer. Defaults to 64, or
+  `maxActionRounds + 1` if higher. Counts every main-model turn in the run,
+  including storage turns and the final answer. The last turn has no tools.
+- `context.summary` (optional): `"auto"` (default) or `"disabled"`.
+- `context.maxTokens` (optional): compaction budget; defaults to 200000,
+  bounded by the active model window. Agent values override
+  `orcha.init({ context })`.
 
 `instructions.md` is required and cannot be empty. At compile time it becomes
 the base system prompt. Orcha appends the compact available-skill catalog and
@@ -1111,7 +1121,9 @@ offline production compilation. Neither command invokes a provider.
    project root. The parent reports `waiting_for_subagent` until each
    synchronous child call returns.
 8. The model loop continues until final output, failure, a pause, or the
-   maximum of 20 action rounds.
+   configured `runLimits` (default 20 action rounds and at least 64 model
+   turns). A conversational resume starts a new run with a fresh budget;
+   submitting client-action results continues the same run.
 9. Usage is normalized and aggregated across every model call in the run.
 10. After `run.completed`, enabled evaluations start in the background.
    `execution.result` is already available; `execution.evaluations` waits
