@@ -1,5 +1,11 @@
 # create-orcha
 
+## 0.4.7
+
+### Patch Changes
+
+- [`c5793d4`](https://github.com/Amarsia/orcha/commit/c5793d48176c17b99194772e3d5ae66714de2026) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Document per-agent `runLimits` and related 1.2–1.4 settings in AGENTS.md, and install compiler tools as app dependencies in the README.
+
 ## 0.4.6
 
 ### Patch Changes
