@@ -672,7 +672,7 @@ metrics, and thresholds:
   "instructions": "Judge the complete response using only confirmed evidence recorded in the session.",
   "enabled": true,
   "provider": "openai",
-  "model": "gpt-5-mini",
+  "model": "gpt-5.4-mini",
   "metrics": [
     {
       "name": "groundedness",
