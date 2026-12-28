@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { loadBuildTool, prepareBuildTooling } from "./build-tooling.js";
+import type { EmittedProject } from "./compiler/action-files.js";
 import { buildProject } from "./compiler/build-project.js";
 import { initializeProject } from "./initialize-project.js";
 import { orcha } from "./orcha.js";
@@ -11,6 +12,7 @@ import type { OrchaClient } from "./orcha.js";
 import { startPlayground } from "./playground/server.js";
 import { loadProject } from "./project-loader.js";
 import { getOrchaRuntimeContext } from "./runtime/context.js";
+import { manifestFileName } from "./runtime/manifest-path.js";
 import { createSessionStore } from "./storage/create-store.js";
 import type { SessionStorageStrategy } from "./storage/create-store.js";
 import {
@@ -77,7 +79,12 @@ switch (command) {
       parsed.values.get("--target"),
     );
     for (const target of targets) {
-      const outputPath = await buildProject({ projectRoot, target });
+      const outputPath = await buildProject({
+        projectRoot,
+        target,
+        clean: true,
+        onActionsWritten: printActionFiles,
+      });
       console.log(`Built ${relative(projectRoot, outputPath)}`);
     }
     break;
@@ -90,6 +97,23 @@ switch (command) {
     break;
   default:
     throw new Error(`Unknown command "${command}". Run "orchajs --help".`);
+}
+
+function printActionFiles({ files, libraries }: EmittedProject): void {
+  if (files.size === 0) {
+    return;
+  }
+  const bytes = [...files.values()].reduce(
+    (total, contents) => total + Buffer.byteLength(contents),
+    0,
+  );
+  const size =
+    bytes < 1_000_000
+      ? `${Math.ceil(bytes / 1_000)} KB`
+      : `${(bytes / 1_000_000).toFixed(1)} MB`;
+  console.log(
+    `Built ${files.size} action file${files.size === 1 ? "" : "s"} (${size}), libraries ${libraries === "external" ? "loaded from node_modules where possible" : "bundled for this project's build tool"}`,
+  );
 }
 
 async function watchProject(
@@ -117,7 +141,7 @@ async function watchProject(
         await buildProject({ projectRoot, target });
       }
       const manifestRaw = await readFile(
-        resolve(projectRoot, ".orcha/dist/manifest.json"),
+        resolve(projectRoot, ".orcha/dist", manifestFileName(targets[0]!)),
         "utf8",
       );
       const manifest = JSON.parse(manifestRaw) as {
@@ -507,9 +531,8 @@ function detectProjectTargets(
   if (hasReactNative) {
     targets.push("react-native");
   }
-  if (hasNext || targets.length === 0) {
-    targets.push("node");
-  }
+  // A browser or mobile app can have a server in the same project.
+  targets.push("node");
   return targets;
 }
 

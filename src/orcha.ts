@@ -1,10 +1,4 @@
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAmarsiaInferenceGenerator } from "./amarsia/inference.js";
@@ -13,6 +7,7 @@ import {
   setNativeRuntimeLoader,
   setSandboxRuntimeLoader,
 } from "./runtime/actions/execute.js";
+import { attachActionFiles } from "./runtime/action-files.js";
 import { executeNativeAction } from "./runtime/actions/native.js";
 import {
   getRegistryCompiler,
@@ -20,7 +15,10 @@ import {
 } from "./runtime/compiler-hook.js";
 import { createOrcha } from "./runtime/create-orcha.js";
 import type { Orcha, OrchaClient } from "./runtime/create-orcha.js";
-import { COMPILED_MANIFEST_PATH } from "./runtime/manifest-path.js";
+import {
+  COMPILED_MANIFEST_PATH,
+  PACKAGE_OUTPUT_DIRECTORY,
+} from "./runtime/manifest-path.js";
 import { setMcpClientFactory } from "./runtime/mcp/client.js";
 import {
   importRuntimeModule,
@@ -80,22 +78,13 @@ function getSharedNodeOrcha(): OrchaClient {
           return compiler(configuration, projectRoot);
         }
         const precompiled = isPrecompiledRuntime();
-        const manifestFile = compiledManifestPath(projectRoot);
         if (precompiled) {
           return loadCompiledManifest(projectRoot, configuration);
         }
-        const registryRoot = resolve(projectRoot, "orcha");
-        if (existsSync(registryRoot)) {
-          const compiled = compileRegistryAtRuntime(
-            configuration.agents,
-            registryRoot,
-            configuration.actions?.runtime ?? "native",
-            "node",
-          );
-          persistDevManifest(projectRoot, manifestFile, compiled);
-          return compiled;
+        if (existsSync(resolve(projectRoot, "orcha"))) {
+          return compileAtRuntime(configuration, projectRoot);
         }
-        if (existsSync(manifestFile)) {
+        if (findCompiledManifest(projectRoot)) {
           return loadCompiledManifest(projectRoot, configuration);
         }
         throw new Error(
@@ -120,76 +109,17 @@ function isPrecompiledRuntime(): boolean {
   );
 }
 
-function persistDevManifest(
-  projectRoot: string,
-  manifestPath: string,
-  bundle: CompiledBundle,
-): void {
-  setGlobalCompiledManifest(bundle);
-  try {
-    mkdirSync(dirname(manifestPath), { recursive: true });
-    writeFileSync(manifestPath, `${JSON.stringify(bundle)}\n`, "utf8");
-  } catch {
-    // Best-effort cache write in development environments.
-  }
-  try {
-    const ownPackageRoot = resolve(
-      dirname(fileURLToPath(import.meta.url)),
-      "..",
-    );
-    const consumerPackageRoot = resolve(projectRoot, "node_modules/orchajs");
-    if (
-      existsSync(consumerPackageRoot) &&
-      realpathSync(consumerPackageRoot) !== realpathSync(ownPackageRoot)
-    ) {
-      const serialized = JSON.stringify(bundle);
-      const esmTarget = resolve(
-        consumerPackageRoot,
-        "dist/runtime/compiled-manifest.js",
-      );
-      const cjsTarget = resolve(
-        consumerPackageRoot,
-        "dist-cjs/runtime/compiled-manifest.js",
-      );
-      if (existsSync(dirname(esmTarget))) {
-        writeFileSync(
-          esmTarget,
-          `export const compiledManifest = ${serialized};\n`,
-          "utf8",
-        );
-      }
-      if (existsSync(dirname(cjsTarget))) {
-        writeFileSync(
-          cjsTarget,
-          `"use strict";\nexports.compiledManifest = ${serialized};\n`,
-          "utf8",
-        );
-      }
-    }
-  } catch {
-    // Best-effort package manifest sync in development environments.
-  }
-}
-
 function loadCompiledManifest(
   projectRoot: string,
   configuration: OrchaInitConfiguration,
 ): CompiledBundle {
-  const manifestPath = compiledManifestPath(projectRoot);
-  if (!existsSync(manifestPath)) {
-    const registryRoot = resolve(projectRoot, "orcha");
-    if (existsSync(registryRoot)) {
-      const compiled = compileRegistryAtRuntime(
-        configuration.agents,
-        registryRoot,
-        configuration.actions?.runtime ?? "native",
-        "node",
-      );
-      persistDevManifest(projectRoot, manifestPath, compiled);
-      return compiled;
+  const manifestPath = findCompiledManifest(projectRoot);
+  if (!manifestPath) {
+    if (existsSync(resolve(projectRoot, "orcha"))) {
+      return compileAtRuntime(configuration, projectRoot);
     }
     throw new Error(
-      `ORCHA_PRODUCTION_BUNDLE_MISSING: "${manifestPath}" was not found. Run "npx orchajs build" before packaging, include ".orcha/dist" in the deployment, or keep the "orcha/" directory available at runtime.`,
+      `ORCHA_PRODUCTION_BUNDLE_MISSING: "${resolve(projectRoot, COMPILED_MANIFEST_PATH)}" was not found. Run "npx orchajs build" after installing dependencies and before packaging. If the deployment reinstalls node_modules, also copy ".orcha/dist" into it.`,
     );
   }
 
@@ -226,41 +156,43 @@ function loadCompiledManifest(
       (name, index) => name !== compiledAgents[index],
     )
   ) {
-    const registryRoot = resolve(projectRoot, "orcha");
-    if (!isPrecompiledRuntime() && existsSync(registryRoot)) {
-      const recompiled = compileRegistryAtRuntime(
-        configuration.agents,
-        registryRoot,
-        configuration.actions?.runtime ?? "native",
-        "node",
-      );
-      persistDevManifest(projectRoot, manifestPath, recompiled);
-      return recompiled;
+    if (
+      !isPrecompiledRuntime() &&
+      existsSync(resolve(projectRoot, "orcha"))
+    ) {
+      return compileAtRuntime(configuration, projectRoot);
     }
     throw new Error(
       `Orcha compiled manifest does not match the registered agents. Run "npx orchajs build" again. Expected [${registeredAgents.join(", ")}], found [${compiledAgents.join(", ")}].`,
     );
   }
-  return bundle;
+  return attachActionFiles(bundle, dirname(manifestPath), projectRoot);
 }
 
-function compiledManifestPath(projectRoot: string): string {
-  return resolve(projectRoot, COMPILED_MANIFEST_PATH);
+/** Finds build output in the project, then inside the installed package. */
+function findCompiledManifest(projectRoot: string): string | undefined {
+  const packageRoot = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    "..",
+  );
+  return [
+    resolve(projectRoot, COMPILED_MANIFEST_PATH),
+    resolve(packageRoot, PACKAGE_OUTPUT_DIRECTORY, "manifest.json"),
+  ].find((path) => existsSync(path));
 }
 
-function compileRegistryAtRuntime(
-  registrations: OrchaInitConfiguration["agents"],
-  registryRoot: string,
-  actionRuntime: "native" | "sandbox",
-  target: "node" | "browser" | "react-native",
+function compileAtRuntime(
+  configuration: OrchaInitConfiguration,
+  projectRoot: string,
 ): CompiledBundle {
-  const { compileRegistry } = requireRuntimeModule<
+  const { compileNodeProject } = requireRuntimeModule<
     typeof import("./compiler/compile.js")
   >(["orchajs", "compiler"]);
-  return compileRegistry(
-    registrations,
-    registryRoot,
-    actionRuntime,
-    target,
+  const { bundle, inlineBundle } = compileNodeProject(
+    configuration.agents,
+    projectRoot,
+    configuration.actions?.runtime ?? "native",
   );
+  setGlobalCompiledManifest(inlineBundle);
+  return bundle;
 }

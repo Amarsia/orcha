@@ -77,7 +77,12 @@ test("CommonJS buildProject, withOrcha, withOrchaMetro, and OrchaWebpackPlugin s
       target: "browser",
     });
     assert.equal(existsSync(outputPath), true);
-    assert.equal(existsSync(resolve(root, ".orcha/dist/manifest.json")), true);
+    assert.equal(
+      existsSync(resolve(root, ".orcha/dist/manifest.browser.json")),
+      true,
+    );
+    // Only the Node build may write the manifest the server loads.
+    assert.equal(existsSync(resolve(root, ".orcha/dist/manifest.json")), false);
 
     const { withOrcha } = require("orchajs/next");
     const relativeManifest = relative(

@@ -83,6 +83,44 @@ export async function importRuntimeModule<T>(
   return await runtimeImport(specifierSegments.join("/")) as T;
 }
 
+/** Loads a generated CommonJS file by absolute path, using Node's cache. */
+export function requireFile<T>(path: string): T {
+  return runtimeRequire(path) as T;
+}
+
+/**
+ * Creates a require() that resolves from the application first, then from the
+ * given file, so compiled actions use the application's own libraries.
+ */
+export function createHostRequire(
+  projectRoot: string | undefined,
+  filePath: string,
+): NodeJS.Require {
+  const fileRequire = createRequire(filePath);
+  if (!projectRoot) {
+    return fileRequire;
+  }
+  const projectRequire = createRequire(resolve(projectRoot, "package.json"));
+  const resolveModule = (
+    specifier: string,
+    options?: { paths?: string[] },
+  ): string => {
+    try {
+      return projectRequire.resolve(specifier, options);
+    } catch (error) {
+      if (!isModuleNotFoundError(error)) {
+        throw error;
+      }
+      return fileRequire.resolve(specifier, options);
+    }
+  };
+  return Object.assign(
+    (specifier: string) => projectRequire(resolveModule(specifier)),
+    projectRequire,
+    { resolve: Object.assign(resolveModule, projectRequire.resolve) },
+  ) as NodeJS.Require;
+}
+
 /**
  * Synchronously loads an optional Node dependency (e.g. `better-sqlite3`,
  * `esbuild`, `chokidar`), falling back to the host application's `node_modules`

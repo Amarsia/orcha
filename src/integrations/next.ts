@@ -1,4 +1,5 @@
-import { relative, resolve, sep } from "node:path";
+import { readFileSync } from "node:fs";
+import { dirname, relative, resolve, sep } from "node:path";
 import { isLocalDevelopment, prepareBuildTooling } from "../build-tooling.js";
 import { COMPILED_MANIFEST_PATH } from "../runtime/manifest-path.js";
 import {
@@ -7,6 +8,7 @@ import {
   watchRuntimeTargets,
 } from "./runtime-build.js";
 import type { RuntimeBuildTarget } from "./runtime-build.js";
+import type { CompiledAgentManifest, CompiledBundle } from "../types.js";
 import { OrchaWebpackPlugin } from "./webpack.js";
 
 export interface OrchaNextOptions {
@@ -54,25 +56,25 @@ export async function withOrcha<T extends NextConfiguration>(
     await prepareBuildTooling(projectRoot, { watch, development: true });
   }
   await queueRuntimeBuild(projectRoot, "browser");
-  await queueRuntimeBuild(projectRoot, "node");
+  // Next.js can omit libraries it does not see imported, so keep them bundled.
+  await queueRuntimeBuild(projectRoot, "node", { libraries: "bundled" });
   if (watch) {
-    watchRuntimeTargets(projectRoot, ["browser", "node"]);
+    watchRuntimeTargets(projectRoot, ["browser", "node"], {
+      libraries: "bundled",
+    });
   }
   const traces = configuration.outputFileTracingIncludes;
-  const relativeManifest = relative(
-    nextRoot,
-    resolve(projectRoot, COMPILED_MANIFEST_PATH),
-  ).split(sep).join("/");
-  const manifest = relativeManifest.startsWith("../")
-    ? relativeManifest
-    : `./${relativeManifest}`;
+  const tracedFiles = compiledFiles(projectRoot).map((path) => {
+    const relativePath = relative(nextRoot, path).split(sep).join("/");
+    return relativePath.startsWith("../") ? relativePath : `./${relativePath}`;
+  });
   const existingWebpack = configuration.webpack;
   return {
     ...configuration,
     outputFileTracingIncludes: {
       ...traces,
       // Next applies this only to routes with a Node server trace.
-      "/*": [...new Set([...(traces?.["/*"] ?? []), manifest])],
+      "/*": [...new Set([...(traces?.["/*"] ?? []), ...tracedFiles])],
     },
     turbopack: {
       ...configuration.turbopack,
@@ -108,6 +110,25 @@ export async function withOrcha<T extends NextConfiguration>(
         : webpackConfiguration;
     },
   } as T;
+}
+
+/** The manifest and every action file it references. */
+function compiledFiles(projectRoot: string): string[] {
+  const manifestPath = resolve(projectRoot, COMPILED_MANIFEST_PATH);
+  const { agents } = JSON.parse(
+    readFileSync(manifestPath, "utf8"),
+  ) as CompiledBundle;
+  const files = new Set([manifestPath]);
+  const visit = (agent: CompiledAgentManifest): void => {
+    for (const action of Object.values(agent.actions ?? {})) {
+      if (action.file) {
+        files.add(resolve(dirname(manifestPath), action.file));
+      }
+    }
+    Object.values(agent.subagents ?? {}).forEach(visit);
+  };
+  Object.values(agents).forEach(visit);
+  return [...files];
 }
 
 function nextTarget(context: NextWebpackContext): RuntimeBuildTarget {

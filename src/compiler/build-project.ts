@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -10,6 +10,17 @@ import {
   setRegistryCompilationActive,
   setRegistryCompiler,
 } from "../runtime/compiler-hook.js";
+import {
+  emitActionFiles,
+  ownedPackageDirectory,
+  writeEmittedProject,
+  writeFileAtomically,
+} from "./action-files.js";
+import type {
+  ActionEntry,
+  EmittedProject,
+  LibraryMode,
+} from "./action-files.js";
 import { compileRegistry } from "./compile.js";
 import {
   builtInProviderCatalog,
@@ -21,7 +32,11 @@ import {
   ensureSandboxDependencies,
   ensureSqliteDependencies,
 } from "../providers/dependencies.js";
-import { COMPILED_MANIFEST_PATH } from "../runtime/manifest-path.js";
+import {
+  COMPILED_MANIFEST_PATH,
+  manifestFileName,
+  PACKAGE_OUTPUT_DIRECTORY,
+} from "../runtime/manifest-path.js";
 import type {
   CompiledAgentManifest,
   CompiledBundle,
@@ -30,6 +45,12 @@ import type {
 export interface BuildProjectOptions {
   projectRoot?: string;
   target?: "node" | "browser" | "react-native";
+  /** Overrides how Node actions load libraries. Detected when omitted. */
+  libraries?: LibraryMode;
+  /** Removes action files left by earlier builds. */
+  clean?: boolean;
+  /** Receives the action files written for the Node target. */
+  onActionsWritten?: (project: EmittedProject) => void;
 }
 
 let registryImportSequence = 0;
@@ -46,12 +67,14 @@ export async function buildProject(
   const { build: bundleEntry } = loadBuildTool("esbuild", projectRoot);
   loadProjectEnvironment(projectRoot);
   const target = options.target ?? "node";
+  const actionEntries = new Map<string, ActionEntry>();
   setRegistryCompiler((configuration, compilerProjectRoot) =>
     compileRegistry(
       configuration.agents,
       resolve(compilerProjectRoot, "orcha"),
       configuration.actions?.runtime ?? "native",
       target,
+      actionEntries,
     ),
   );
   const temporaryDirectory = resolve(projectRoot, ".orcha/.build");
@@ -242,12 +265,26 @@ export async function buildProject(
         : {}),
       logLevel: "silent",
     });
-    await writeFile(
-      manifestPath,
-      `${JSON.stringify(compiledBundle)}\n`,
-      "utf8",
-    );
-    await syncPackageCompiledManifest(projectRoot, compiledBundle);
+    // Browser and React Native cannot load files, so their code stays inline.
+    const project: EmittedProject =
+      target === "node"
+        ? emitActionFiles({
+            projectRoot,
+            bundle: compiledBundle,
+            actionEntries,
+            libraries: options.libraries,
+          })
+        : { bundle: compiledBundle, files: new Map(), libraries: "bundled" };
+    const clean = options.clean === true && target === "node";
+    writeEmittedProject(dirname(manifestPath), project, {
+      clean,
+      manifestFile: manifestFileName(target),
+    });
+    setGlobalCompiledManifest(compiledBundle);
+    syncInstalledPackage(projectRoot, target, project, clean);
+    if (target === "node") {
+      options.onActionsWritten?.(project);
+    }
 
     return outputPath;
   } finally {
@@ -262,38 +299,40 @@ export async function buildProject(
   }
 }
 
-async function syncPackageCompiledManifest(
+/**
+ * Places the output inside the installed package so it is deployed wherever
+ * orchajs is, without extra packaging configuration.
+ */
+function syncInstalledPackage(
   projectRoot: string,
-  bundle: CompiledBundle,
-): Promise<void> {
-  setGlobalCompiledManifest(bundle);
+  target: "node" | "browser" | "react-native",
+  project: EmittedProject,
+  clean: boolean,
+): void {
   try {
-    const ownPackageRoot = resolve(esmCompilerDirectory(), "../..");
-    const consumerPackageRoot = resolve(projectRoot, "node_modules/orchajs");
-    if (
-      existsSync(consumerPackageRoot) &&
-      realpathSync(consumerPackageRoot) !== realpathSync(ownPackageRoot)
-    ) {
-      const serialized = JSON.stringify(bundle);
-      const esmContents = `export const compiledManifest = ${serialized};\n`;
-      const cjsContents = `"use strict";\nexports.compiledManifest = ${serialized};\n`;
-      const esmTarget = resolve(
-        consumerPackageRoot,
-        "dist/runtime/compiled-manifest.js",
-      );
-      const cjsTarget = resolve(
-        consumerPackageRoot,
-        "dist-cjs/runtime/compiled-manifest.js",
-      );
-      if (existsSync(dirname(esmTarget))) {
-        await writeFile(esmTarget, esmContents, "utf8").catch(() => undefined);
-      }
-      if (existsSync(dirname(cjsTarget))) {
-        await writeFile(cjsTarget, cjsContents, "utf8").catch(() => undefined);
-      }
+    const packageDirectory = ownedPackageDirectory(projectRoot);
+    if (!packageDirectory) {
+      return;
     }
+    if (target === "node") {
+      writeEmittedProject(
+        resolve(packageDirectory, PACKAGE_OUTPUT_DIRECTORY),
+        project,
+        { clean },
+      );
+      return;
+    }
+    const serialized = JSON.stringify(project.bundle);
+    writeFileAtomically(
+      resolve(packageDirectory, "dist/runtime/compiled-manifest.js"),
+      `export const compiledManifest = ${serialized};\n`,
+    );
+    writeFileAtomically(
+      resolve(packageDirectory, "dist-cjs/runtime/compiled-manifest.js"),
+      `"use strict";\nexports.compiledManifest = ${serialized};\n`,
+    );
   } catch {
-    // Best-effort package manifest sync.
+    // Read-only installs, such as Yarn PnP, rely on .orcha/dist instead.
   }
 }
 

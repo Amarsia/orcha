@@ -1,0 +1,190 @@
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, resolve } from "node:path";
+import test from "node:test";
+import {
+  compileNodeProject,
+  compileRegistry,
+} from "../dist/compiler/compile.js";
+import {
+  emitActionFiles,
+  writeEmittedProject,
+} from "../dist/compiler/action-files.js";
+import { attachActionFiles } from "../dist/runtime/action-files.js";
+import { executeNativeAction } from "../dist/runtime/actions/native.js";
+
+const registrations = {
+  parser: "./parser",
+  coordinator: {
+    path: "./coordinator",
+    subagents: { parser: "./parser" },
+  },
+};
+
+async function withProject(run, packageManifest = {}) {
+  const root = await mkdtemp(resolve(tmpdir(), "orchajs-action-files-"));
+  const agent = (name) =>
+    JSON.stringify({ name, provider: "openai", model: "gpt-test" });
+  const files = {
+    "package.json": JSON.stringify({
+      name: "action-files-fixture",
+      dependencies: { "common-lib": "1.0.0", "module-lib": "1.0.0" },
+      ...packageManifest,
+    }),
+    "node_modules/common-lib/package.json": JSON.stringify({
+      name: "common-lib",
+      version: "1.0.0",
+      main: "index.js",
+    }),
+    "node_modules/common-lib/index.js":
+      'let calls = 0;\nexports.marker = "COMMON_LIBRARY_CODE";\nexports.count = () => ++calls;\n',
+    "node_modules/module-lib/package.json": JSON.stringify({
+      name: "module-lib",
+      version: "1.0.0",
+      type: "module",
+      exports: "./index.js",
+    }),
+    "node_modules/module-lib/index.js":
+      'export default "MODULE_LIBRARY_CODE";\n',
+    "orcha/parser/index.json": agent("Parser"),
+    "orcha/parser/instructions.md": "Parse.",
+    "orcha/parser/actions/parse/index.json": JSON.stringify({
+      name: "parse",
+      description: "Parses.",
+      parameters: { type: "object" },
+    }),
+    "orcha/parser/actions/parse/index.js": [
+      'import { count, marker } from "common-lib";',
+      'import moduleMarker from "module-lib";',
+      "let actionCalls = 0;",
+      "export default () => ({",
+      "  marker,",
+      "  moduleMarker,",
+      "  actionCalls: ++actionCalls,",
+      "  libraryCalls: count(),",
+      "});",
+      "",
+    ].join("\n"),
+    "orcha/coordinator/index.json": agent("Coordinator"),
+    "orcha/coordinator/instructions.md": "Coordinate.",
+  };
+  try {
+    for (const [path, contents] of Object.entries(files)) {
+      const target = resolve(root, path);
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, contents, "utf8");
+    }
+    await run(root);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+async function readActionFile(root) {
+  const directory = resolve(root, ".orcha/dist/actions");
+  const names = await readdir(directory);
+  assert.equal(names.length, 1, "shared agents must share one action file");
+  return readFile(resolve(directory, names[0]), "utf8");
+}
+
+test("writes a shared action once and keeps code out of the manifest", async () => {
+  await withProject(async (root) => {
+    compileNodeProject(registrations, root);
+    const manifest = await readFile(
+      resolve(root, ".orcha/dist/manifest.json"),
+      "utf8",
+    );
+    const { agents } = JSON.parse(manifest);
+    assert.doesNotMatch(manifest, /__orchaActionModule/);
+    assert.equal(
+      agents.parser.actions.parse.file,
+      agents.coordinator.subagents.parser.actions.parse.file,
+    );
+    await readActionFile(root);
+  });
+});
+
+test("loads CommonJS libraries from the project and bundles ESM libraries", async () => {
+  await withProject(async (root) => {
+    const { bundle } = compileNodeProject(registrations, root);
+    const code = await readActionFile(root);
+    assert.doesNotMatch(code, /COMMON_LIBRARY_CODE/);
+    assert.match(code, /MODULE_LIBRARY_CODE/);
+
+    const action = bundle.agents.parser.actions.parse;
+    assert.deepEqual(action.libraries, ["common-lib"]);
+    const first = await executeNativeAction(action, {}, {});
+    const second = await executeNativeAction(action, {}, {});
+    assert.deepEqual(first, {
+      marker: "COMMON_LIBRARY_CODE",
+      moduleMarker: "MODULE_LIBRARY_CODE",
+      actionCalls: 1,
+      libraryCalls: 1,
+    });
+    assert.equal(second.actionCalls, 1, "action state resets on every call");
+    assert.equal(second.libraryCalls, 2, "libraries load once per process");
+  });
+});
+
+test("bundles libraries that are undeclared or used with a bundler", async () => {
+  for (const packageManifest of [
+    { dependencies: {}, devDependencies: { "common-lib": "1.0.0" } },
+    { scripts: { build: "tsup src/index.ts" } },
+  ]) {
+    await withProject(async (root) => {
+      compileNodeProject(registrations, root);
+      assert.match(await readActionFile(root), /COMMON_LIBRARY_CODE/);
+    }, packageManifest);
+  }
+});
+
+test("keeps source hashes based on the fully bundled code", async () => {
+  await withProject(async (root) => {
+    const inline = compileRegistry(registrations, resolve(root, "orcha"));
+    const { bundle } = compileNodeProject(registrations, root);
+    assert.match(inline.agents.parser.actions.parse.source, /COMMON_LIBRARY_CODE/);
+    assert.equal(
+      bundle.agents.parser.actions.parse.sourceHash,
+      inline.agents.parser.actions.parse.sourceHash,
+    );
+  });
+});
+
+test("removes stale action files only when cleaning", async () => {
+  await withProject(async (root) => {
+    const actionEntries = new Map();
+    const bundle = compileRegistry(
+      registrations,
+      resolve(root, "orcha"),
+      "native",
+      "node",
+      actionEntries,
+    );
+    const project = emitActionFiles({ projectRoot: root, bundle, actionEntries });
+    const directory = resolve(root, ".orcha/dist");
+    const stale = resolve(directory, "actions/stale.cjs");
+    await mkdir(dirname(stale), { recursive: true });
+    await writeFile(stale, "", "utf8");
+    writeEmittedProject(directory, project);
+    assert.equal(existsSync(stale), true);
+    writeEmittedProject(directory, project, { clean: true });
+    assert.equal(existsSync(stale), false);
+  });
+});
+
+test("fails at startup when an action file was not deployed", async () => {
+  await withProject(async (root) => {
+    compileNodeProject(registrations, root);
+    const directory = resolve(root, ".orcha/dist");
+    const manifest = JSON.parse(
+      await readFile(resolve(directory, "manifest.json"), "utf8"),
+    );
+    await rm(resolve(directory, "actions"), { recursive: true });
+    assert.throws(
+      () => attachActionFiles(manifest, directory, root),
+      /ORCHA_ACTION_FILE_MISSING: Action "parse"/,
+    );
+  });
+});
