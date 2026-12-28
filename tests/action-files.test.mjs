@@ -1,9 +1,21 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import { buildProject } from "../dist/compiler/build-project.js";
+import { splitActionCode } from "../dist/compiler/bundled-actions.js";
 import {
   compileNodeProject,
   compileRegistry,
@@ -14,6 +26,7 @@ import {
 } from "../dist/compiler/action-files.js";
 import { attachActionFiles } from "../dist/runtime/action-files.js";
 import { executeNativeAction } from "../dist/runtime/actions/native.js";
+import { attachActionCode } from "../dist/runtime/bundled-actions.js";
 
 const registrations = {
   parser: "./parser",
@@ -186,5 +199,94 @@ test("fails at startup when an action file was not deployed", async () => {
       () => attachActionFiles(manifest, directory, root),
       /ORCHA_ACTION_FILE_MISSING: Action "parse"/,
     );
+  });
+});
+
+test("holds a shared action once as a function for bundle.js", async () => {
+  await withProject(async (root) => {
+    const inline = compileRegistry(registrations, resolve(root, "orcha"));
+    const split = splitActionCode(inline);
+    assert.equal(split.code.split("COMMON_LIBRARY_CODE").length - 1, 1);
+    assert.doesNotMatch(JSON.stringify(split.bundle), /COMMON_LIBRARY_CODE/);
+
+    const modulePath = resolve(root, "action-code.mjs");
+    await writeFile(
+      modulePath,
+      `${split.code}export default __orchaActionCode();`,
+      "utf8",
+    );
+    const { default: code } = await import(pathToFileURL(modulePath).href);
+    const { agents } = attachActionCode(split.bundle, code);
+    const action = agents.coordinator.subagents.parser.actions.parse;
+    assert.equal(action.factory, agents.parser.actions.parse.factory);
+    await executeNativeAction(action, {}, {});
+    const result = await executeNativeAction(action, {}, {});
+    assert.equal(result.marker, "COMMON_LIBRARY_CODE");
+    assert.equal(result.actionCalls, 1, "each call starts with fresh state");
+  });
+});
+
+test("keeps sandboxed action code as text for bundle.js", async () => {
+  await withProject(async (root) => {
+    const inline = compileRegistry(
+      registrations,
+      resolve(root, "orcha"),
+      "sandbox",
+    );
+    const split = splitActionCode(inline);
+    const modulePath = resolve(root, "action-code.mjs");
+    await writeFile(
+      modulePath,
+      `${split.code}export default __orchaActionCode();`,
+      "utf8",
+    );
+    const { default: code } = await import(pathToFileURL(modulePath).href);
+    const restored = attachActionCode(split.bundle, code);
+    assert.equal(
+      restored.agents.parser.actions.parse.source,
+      inline.agents.parser.actions.parse.source,
+    );
+  });
+});
+
+test("bundle.js keeps action names and survives an app's own bundling", async () => {
+  await withProject(async (root) => {
+    await writeFile(
+      resolve(root, "orcha/parser/actions/parse/index.js"),
+      "class ParseError {}\nexport default () => new ParseError().constructor.name;\n",
+      "utf8",
+    );
+    await writeFile(
+      resolve(root, "orcha/index.ts"),
+      [
+        'import { orcha } from "orchajs";',
+        `orcha.init({ providers: { openai: "test-key" }, agents: ${JSON.stringify(registrations)} });`,
+      ].join("\n"),
+      "utf8",
+    );
+    await symlink(
+      fileURLToPath(new URL("..", import.meta.url)),
+      resolve(root, "node_modules/orchajs"),
+      "dir",
+    );
+    const outfile = resolve(root, "app.mjs");
+    await build({
+      entryPoints: [await buildProject({ projectRoot: root })],
+      outfile,
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      // A banner the app's bundler cannot see, common in server builds.
+      banner: {
+        js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);',
+      },
+      logLevel: "silent",
+    });
+
+    const { orcha } = await import(pathToFileURL(outfile).href);
+    orcha.init({ providers: { openai: "test-key" }, agents: registrations });
+    const action = orcha.getCompiledBundle().agents.parser.actions.parse;
+    assert.equal(await executeNativeAction(action, {}, {}), "ParseError");
+    await orcha.close();
   });
 });

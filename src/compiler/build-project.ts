@@ -21,6 +21,7 @@ import type {
   EmittedProject,
   LibraryMode,
 } from "./action-files.js";
+import { ACTION_CODE_FUNCTION, splitActionCode } from "./bundled-actions.js";
 import { compileRegistry } from "./compile.js";
 import {
   builtInProviderCatalog,
@@ -64,7 +65,10 @@ export async function buildProject(
     throw new Error('Missing "orcha/index.ts". Run "orchajs init" first.');
   }
   await prepareBuildTooling(projectRoot);
-  const { build: bundleEntry } = loadBuildTool("esbuild", projectRoot);
+  const { build: bundleEntry, transform: transformCode } = loadBuildTool(
+    "esbuild",
+    projectRoot,
+  );
   loadProjectEnvironment(projectRoot);
   const target = options.target ?? "node";
   const actionEntries = new Map<string, ActionEntry>();
@@ -206,6 +210,34 @@ export async function buildProject(
         inference: inferenceEnabled,
         cloudStorage: cloudStorageEnabled,
       });
+    // Browser and React Native output is still inline.
+    const nodeActions =
+      target === "node" ? splitActionCode(compiledBundle) : undefined;
+    let compiledBundleSource = [
+      `const compiledBundle = ${JSON.stringify(compiledBundle)};`,
+    ];
+    let actionCode: string | undefined;
+    if (nodeActions) {
+      // Minified apart from the runtime so that identifiers are not renamed:
+      // actions keep their function and class names, and functions they send
+      // elsewhere stay free of esbuild helpers.
+      actionCode = (
+        await transformCode(nodeActions.code, {
+          format: "esm",
+          minifyWhitespace: true,
+          minifySyntax: true,
+          legalComments: "none",
+        })
+      ).code;
+      const attachPath = resolve(
+        compilerDirectory,
+        "../runtime/bundled-actions.js",
+      ).replaceAll("\\", "/");
+      compiledBundleSource = [
+        `import { attachActionCode } from ${JSON.stringify(attachPath)};`,
+        `const compiledBundle = attachActionCode(${JSON.stringify(nodeActions.bundle)}, ${ACTION_CODE_FUNCTION}());`,
+      ];
+    }
     await writeFile(
       productionEntryPath,
       [
@@ -219,7 +251,7 @@ export async function buildProject(
         mcpRuntimeSource,
         optionalFeatureRuntimeSource,
         sandboxRuntimeSource,
-        `const compiledBundle = ${JSON.stringify(compiledBundle)};`,
+        ...compiledBundleSource,
         "const generateProviderResponse = createProviderResponseGenerator(includedProviders);",
         "export const orcha = createOrcha(() => compiledBundle, generateProviderResponse, runtimePlatform);",
         "export default orcha;",
@@ -240,6 +272,7 @@ export async function buildProject(
             ? ["chrome110", "firefox110", "safari16"]
             : "es2022",
       minify: true,
+      ...(actionCode ? { footer: { js: actionCode } } : {}),
       legalComments: "none",
       define: {
         "process.env.ORCHA_INCLUDE_SANDBOX": JSON.stringify(

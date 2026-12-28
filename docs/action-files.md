@@ -3,7 +3,7 @@
 Compile actions into real JavaScript files that import their libraries from
 `node_modules`, like a regular framework.
 
-**Status:** Phase 1 complete, except the real Lambda test (after publish)
+**Status:** Phases 1 and 2 done, except the real Lambda test (after publish)
 **Release:** next minor, 1.5.0. All phases are finished before publishing
 
 ## Why
@@ -73,7 +73,7 @@ Reported project, built on both versions:
 
 Its 10 actions gave identical results on both versions across 33 calls,
 including real PDF and docx files. Its Lambda packages all of `.orcha/dist` but
-never loads `bundle.js`, which stays large until Phase 2.
+never loads `bundle.js`, which Phase 2 shrinks to 10.6 MB.
 
 ## Known behavior changes
 
@@ -89,6 +89,9 @@ never loads `bundle.js`, which stays large until Phase 2.
   write `manifest.<target>.json`. `orchajs build` now always includes the Node
   target. A server that relied only on a Vite, Webpack or Metro plugin build
   must run `orchajs build`.
+
+- An app that minifies its own server bundle also renames functions and classes
+  inside actions in `bundle.js`, as it does for the rest of the app.
 
 ## Existing sessions must keep working
 
@@ -145,13 +148,23 @@ This blocks the release if it fails.
 
 ## Phase 2: Bundled Node output
 
-- [ ] Include each unique action once in `bundle.js`
-- [ ] Share libraries between actions
+- [x] Include each unique action once in `bundle.js`, as a function
+- [x] Minify action code apart from the runtime, without renaming, so function
+      and class names survive
+
+Sharing libraries between actions was dropped. On the reported project it saved
+about 0.3 MB more and added a lot of complexity.
+
+| Reported project | 1.4.0 | 1.5.0 |
+|---|---|---|
+| `bundle.js` | 47 MB | 10.6 MB |
+| Importing `bundle.js` | 0.28 s, 462 MB memory | 0.11 s, 152 MB memory |
 
 **Test**
-- [ ] Standalone `bundle.js` runs without `node_modules`
-- [ ] esbuild plugin
-- [ ] `serverless-esbuild`
+- [x] Standalone `bundle.js` runs without `node_modules`, native and sandbox
+- [x] esbuild plugin: five Hono templates and the playground
+- [x] Reported project: same results and hashes as 1.4.0 from `bundle.js`
+- [x] `serverless-esbuild`: packaged handler runs, as on 1.4.0
 
 ## Phase 3: Browser, React Native and sandbox
 
@@ -203,3 +216,4 @@ This blocks the release if it fails.
 | 2026-12-29 | 1 | 146 + 4 tests pass. Playground passes on 1.4.0 sessions, all loading modes and storage. Open battle failures: stale storage key expectation, and two subagent cases not compared with 1.4.0 |
 | 2026-12-29 | 1 | Five Hono templates and `amarsia-app` pass. Fixed: a browser build overwrote the Node manifest, so Next.js apps got no action files. Standalone Next.js now runs an action from its file |
 | 2026-12-29 | 1 | Dev reload, `create-orcha`, Node ESM and CommonJS, Bun, imitated deployments and the reported project pass. Both subagent battle cases also fail on 1.4.0 |
+| 2026-12-29 | 2 | Each action once in `bundle.js`. Fixed during testing: leaving the runtime unrenamed crashed a Hono template whose build adds its own `createRequire` import |

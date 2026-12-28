@@ -1,5 +1,8 @@
 import { createRequire } from "node:module";
-import type { CompiledActionManifest } from "../../types.js";
+import type {
+  ActionFactory,
+  CompiledActionManifest,
+} from "../../types.js";
 import {
   createHostRequire,
   requireFile,
@@ -13,8 +16,6 @@ type LocalActionFunction = (
   context: LocalActionContext,
 ) => unknown | Promise<unknown>;
 
-type ActionFactory = (require: NodeJS.Require) => unknown;
-
 export async function executeNativeAction(
   action: CompiledActionManifest,
   parameters: Record<string, unknown>,
@@ -22,7 +23,9 @@ export async function executeNativeAction(
 ): Promise<unknown> {
   const executable = action.file
     ? loadActionFile(action, action.file)
-    : evaluateActionSource(action);
+    : action.factory
+      ? action.factory(require)
+      : evaluateActionSource(action);
   if (typeof executable !== "function") {
     throw new Error(
       `Action "${action.name}" index.js must export a default function.`,

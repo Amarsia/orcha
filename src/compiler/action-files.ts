@@ -11,12 +11,9 @@ import {
 import { createRequire } from "node:module";
 import { dirname, relative, resolve, sep } from "node:path";
 import type { Metafile } from "esbuild";
+import { mapBundleActions } from "../runtime/map-actions.js";
 import { requireOptionalModule } from "../runtime/node-module-loader.js";
-import type {
-  CompiledActionManifest,
-  CompiledAgentManifest,
-  CompiledBundle,
-} from "../types.js";
+import type { CompiledActionManifest, CompiledBundle } from "../types.js";
 
 /** Where an action was compiled from, keyed by its source hash. */
 export interface ActionEntry {
@@ -136,17 +133,7 @@ export function emitActionFiles(options: {
       ...(output.libraries.length > 0 ? { libraries: output.libraries } : {}),
     };
   };
-  const emitAgent = (agent: CompiledAgentManifest): CompiledAgentManifest => ({
-    ...agent,
-    actions: mapValues(agent.actions, emitAction),
-    subagents: mapValues(agent.subagents, emitAgent),
-  });
-
-  return {
-    bundle: { ...bundle, agents: mapValues(bundle.agents, emitAgent) },
-    files,
-    libraries,
-  };
+  return { bundle: mapBundleActions(bundle, emitAction), files, libraries };
 }
 
 /**
@@ -344,13 +331,4 @@ function packageName(specifier: string): string | undefined {
   return specifier.startsWith("@")
     ? segments.slice(0, 2).join("/")
     : segments[0];
-}
-
-function mapValues<T>(
-  values: Record<string, T> | undefined,
-  transform: (value: T) => T,
-): Record<string, T> {
-  return Object.fromEntries(
-    Object.entries(values ?? {}).map(([key, value]) => [key, transform(value)]),
-  );
 }

@@ -1,10 +1,7 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import type {
-  CompiledActionManifest,
-  CompiledAgentManifest,
-  CompiledBundle,
-} from "../types.js";
+import type { CompiledActionManifest, CompiledBundle } from "../types.js";
+import { mapBundleActions } from "./map-actions.js";
 import { createHostRequire } from "./node-module-loader.js";
 
 /**
@@ -41,31 +38,11 @@ export function attachActionFiles(
     }
     return { ...action, file, moduleRoot: projectRoot };
   };
-  const attachAgent = (
-    agent: CompiledAgentManifest,
-  ): CompiledAgentManifest => ({
-    ...agent,
-    actions: mapValues(agent.actions, attachAction),
-    subagents: mapValues(agent.subagents, attachAgent),
-  });
-
-  const attached = {
-    ...bundle,
-    agents: mapValues(bundle.agents, attachAgent),
-  };
+  const attached = mapBundleActions(bundle, attachAction);
   for (const [library, actions] of missingLibraries) {
     console.warn(
       `[orcha] "${library}" is not installed in this deployment, so these actions will fail when called: ${[...actions].join(", ")}. Deploy node_modules, or bundle the app with an Orcha plugin.`,
     );
   }
   return attached;
-}
-
-function mapValues<T>(
-  values: Record<string, T> | undefined,
-  transform: (value: T) => T,
-): Record<string, T> {
-  return Object.fromEntries(
-    Object.entries(values ?? {}).map(([key, value]) => [key, transform(value)]),
-  );
 }
