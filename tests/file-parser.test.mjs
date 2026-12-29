@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { deflateRawSync } from "node:zlib";
+// Internal modules are imported directly, without the Node runtime.
+import "../dist/runtime/file-access-node.js";
 import { OrchaError } from "../dist/errors.js";
 import { normalizeInlineFile, normalizeLocalFile } from "../dist/file-content.js";
 import {

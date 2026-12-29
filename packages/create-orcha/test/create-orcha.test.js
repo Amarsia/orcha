@@ -35,7 +35,7 @@ test("creates a complete standalone project without installing dependencies", as
     assert.equal(packageJson.dependencies.orchajs, packageMetadata.orchaVersion);
     assert.equal(
       packageJson.devDependencies["@orchajs/playground-ui"],
-      "^0.2.2",
+      "^0.3.0",
     );
     assert.equal(packageJson.devDependencies.esbuild, "^0.25.9");
     assert.equal(packageJson.devDependencies.chokidar, "^4.0.3");

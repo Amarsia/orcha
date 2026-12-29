@@ -1216,7 +1216,8 @@ function loadOpenTelemetryApi(): Promise<OpenTelemetryApi> {
   return openTelemetryApiPromise;
 }
 
-const runtimeImport = new Function(
-  "specifier",
-  "return import(specifier)",
-) as (specifier: string) => Promise<OpenTelemetryApi>;
+/** Hidden from bundlers, and created on use so pages that forbid eval load. */
+function runtimeImport(specifier: string): Promise<OpenTelemetryApi> {
+  const load = new Function("specifier", "return import(specifier)");
+  return load(specifier) as Promise<OpenTelemetryApi>;
+}

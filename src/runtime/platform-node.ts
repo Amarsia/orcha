@@ -8,6 +8,7 @@ import {
   createCloudSessionDataStore,
   createCloudSessionStore,
 } from "./optional-features.js";
+import "./file-access-node.js";
 import type { RuntimePlatform } from "./platform.js";
 import { waitUntil } from "./vercel-wait-until.js";
 

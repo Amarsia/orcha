@@ -8,6 +8,10 @@ import {
   isInlineBlobUri,
   readLocalFileContent,
 } from "./file-content.js";
+import {
+  getNodeFileAccess,
+  requireNodeFileAccess,
+} from "./runtime/file-access.js";
 import type {
   ParsedFileStorageContext,
   ProviderMessage,
@@ -573,14 +577,11 @@ export async function cleanupSessionParsedFiles(
   }
   const safeSession = sanitizeSegment(sessionId);
 
-  if (storageContext?.parsedDir && isNodeRuntime()) {
+  const files = getNodeFileAccess();
+  if (storageContext?.parsedDir && files) {
     try {
-      const fsModule = "node:fs/promises";
-      const pathModule = "node:path";
-      const { rm } = await import(fsModule);
-      const path = await import(pathModule);
-      const sessionDir = path.join(storageContext.parsedDir, safeSession);
-      await rm(sessionDir, { recursive: true, force: true });
+      const sessionDir = files.path.join(storageContext.parsedDir, safeSession);
+      await files.fs.rm(sessionDir, { recursive: true, force: true });
     } catch {
       // Ignore cleanup failures if directory does not exist.
     }
@@ -612,7 +613,7 @@ export async function parseAndCacheLocalDocument(
   const inline = isInlineBlobUri(content.filePath);
   const sessionId = storageContext?.sessionId;
   const useNodeDisk = Boolean(
-    isNodeRuntime() &&
+    getNodeFileAccess() &&
       (storageContext?.parsedDir || !storageContext?.dataStore),
   );
 
@@ -623,11 +624,10 @@ export async function parseAndCacheLocalDocument(
     storageHash = extractInlineBlobHash(content.filePath);
     cacheKey = `${PARSER_VERSION}|inline|${sessionId ?? "shared"}|${kind}|${content.filePath}`;
   } else {
-    const fsModule = "node:fs/promises";
-    const { stat } = await import(fsModule);
+    const { fs } = requireNodeFileAccess(content.filePath);
     let fileStats: { mtimeMs: number; size: number };
     try {
-      fileStats = await stat(content.filePath);
+      fileStats = await fs.stat(content.filePath);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new OrchaError(
@@ -1006,8 +1006,7 @@ async function resolveNodeParsedFilePath(
   hash: string,
   storageContext?: ParsedFileStorageContext,
 ): Promise<string> {
-  const pathModule = "node:path";
-  const path = await import(pathModule);
+  const { path } = requireNodeFileAccess(fileName);
   const baseDir =
     storageContext?.parsedDir ?? path.resolve(process.cwd(), ".orcha", "parsed");
   const sessionFolder = storageContext?.sessionId
@@ -1023,10 +1022,10 @@ async function loadParsedDocumentFromNodeDisk(
   fileName: string,
   mimeType: string,
 ): Promise<ParsedLocalDocument | undefined> {
-  const fsModule = "node:fs/promises";
-  const pathModule = "node:path";
-  const { readFile } = await import(fsModule);
-  const path = await import(pathModule);
+  const {
+    fs: { readFile },
+    path,
+  } = requireNodeFileAccess(parsedFilePath);
   try {
     const diskText = await readFile(parsedFilePath, "utf8");
     const rawManifest = await readFile(`${parsedFilePath}.meta.json`, "utf8");
@@ -1081,10 +1080,10 @@ async function persistParsedArtifactsToNodeDisk(
   persistedPath: string;
   images: ExtractedDocumentImage[];
 }> {
-  const fsModule = "node:fs/promises";
-  const pathModule = "node:path";
-  const { mkdir, writeFile } = await import(fsModule);
-  const path = await import(pathModule);
+  const {
+    fs: { mkdir, writeFile },
+    path,
+  } = requireNodeFileAccess(baseTextPath);
 
   try {
     const dir = path.dirname(baseTextPath);
@@ -1142,14 +1141,6 @@ async function persistParsedArtifactsToNodeDisk(
   }
 }
 
-function isNodeRuntime(): boolean {
-  return (
-    typeof process !== "undefined" &&
-    typeof process.versions === "object" &&
-    Boolean(process.versions?.node)
-  );
-}
-
 function sanitizeSegment(value: string): string {
   const cleaned = value.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^\.+/, "");
   return cleaned || "item";
@@ -1179,14 +1170,9 @@ function readZipUtf8(
 
 async function sha256Hex(data: Uint8Array | string): Promise<string> {
   const bytes = typeof data === "string" ? utf8Encoder.encode(data) : data;
-  if (isNodeRuntime()) {
-    try {
-      const cryptoModule = "node:crypto";
-      const { createHash } = await import(cryptoModule);
-      return createHash("sha256").update(bytes).digest("hex");
-    } catch {
-      // Fall through to Web Crypto / JS fallback.
-    }
+  const files = getNodeFileAccess();
+  if (files) {
+    return files.createHash("sha256").update(bytes).digest("hex");
   }
   if (
     typeof globalThis.crypto !== "undefined" &&
@@ -1381,30 +1367,15 @@ async function readZipEntries(
   return files;
 }
 
-let cachedNodeInflateRawSync:
-  | ((input: Uint8Array, options: { maxOutputLength: number }) => Uint8Array)
-  | null
-  | undefined;
-
 async function inflateRawBytes(
   slice: Uint8Array,
   maxOutputLength: number,
 ): Promise<Uint8Array> {
   // 1. Node.js native C++ fast path.
-  if (isNodeRuntime() && cachedNodeInflateRawSync !== null) {
-    if (cachedNodeInflateRawSync === undefined) {
-      try {
-        const zlibModule = "node:zlib";
-        const mod = await import(zlibModule);
-        cachedNodeInflateRawSync = mod.inflateRawSync;
-      } catch {
-        cachedNodeInflateRawSync = null;
-      }
-    }
-    if (cachedNodeInflateRawSync) {
-      const out = cachedNodeInflateRawSync(slice, { maxOutputLength });
-      return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
-    }
+  const files = getNodeFileAccess();
+  if (files) {
+    const out = files.inflateRawSync(slice, { maxOutputLength });
+    return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
   }
 
   // 2. Web Standard native DecompressionStream("deflate-raw") (browsers, Edge, modern Expo).

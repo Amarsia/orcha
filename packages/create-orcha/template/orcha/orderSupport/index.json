@@ -2,7 +2,7 @@
   "name": "Order Support",
   "description": "Look up confirmed order data and explain its status and next step.",
   "provider": "openai",
-  "model": "gpt-5-mini",
+  "model": "gpt-5.4-mini",
   "region": "provider_managed",
   "maxTokens": 4096,
   "outputType": "text"

@@ -1,5 +1,6 @@
 import { createAmarsiaInferenceGenerator } from "./amarsia/inference.js";
 import { generateBrowserProviderResponse } from "./providers/browser.js";
+import { executeNativeAction } from "./runtime/actions/browser-native.js";
 import { setNativeRuntimeLoader } from "./runtime/actions/execute.js";
 import { compiledManifest } from "./runtime/compiled-manifest.js";
 import { getGlobalCompiledManifest } from "./runtime/compiler-hook.js";
@@ -13,10 +14,7 @@ import {
 import { reactNativeRuntimePlatform } from "./runtime/platform-react-native.js";
 import { CloudSessionDataStore, CloudSessionStore } from "./storage/cloud.js";
 
-setNativeRuntimeLoader(async () => {
-  const modulePath = "./runtime/actions/browser-native.js";
-  return import(modulePath);
-});
+setNativeRuntimeLoader(async () => ({ executeNativeAction }));
 setInferenceGeneratorFactory(createAmarsiaInferenceGenerator);
 setCloudSessionStoreFactory((options) => new CloudSessionStore(options));
 setCloudSessionDataStoreFactory(

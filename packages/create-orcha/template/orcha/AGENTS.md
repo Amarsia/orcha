@@ -30,12 +30,21 @@ under `.orcha/sessions/<agentName>/`; opt-in SQLite stores all agents in
 
 ## Production deployment
 
-`orchajs build` writes `.orcha/dist/bundle.js` for bundler integrations and
-`.orcha/dist/manifest.json` for unbundled production runtimes. If deployment
-uses plain `tsc`, `serverless-plugin-typescript`, or another packager that
-does not use `orchajs/esbuild`, explicitly include `.orcha/dist/**` in the
-deployment artifact. AWS Lambda loads the manifest automatically; other
-unbundled environments require `NODE_ENV=production` or
+`orchajs build` writes:
+
+- `.orcha/dist/manifest.json` — agent config and a reference to each action
+- `.orcha/dist/actions/` — one file per unique action
+- `.orcha/dist/bundle.js` — self-contained output for bundler integrations
+
+Deploy the whole `.orcha/dist` directory. Copying only `manifest.json` fails
+at startup. If the build reinstalls `node_modules` after `orchajs build`,
+copy `.orcha/dist` again afterwards. When libraries load from
+`node_modules`, deploy `node_modules` too.
+
+If deployment uses plain `tsc`, `serverless-plugin-typescript`, or another
+packager that does not use `orchajs/esbuild`, explicitly include
+`.orcha/dist/**` in the deployment artifact. AWS Lambda loads the build
+automatically; other unbundled environments require `NODE_ENV=production` or
 `ORCHA_USE_BUILD=1`.
 
 For Serverless Framework manual builds:
@@ -48,7 +57,14 @@ package:
 
 Do not assume that a successful `orchajs build` means the generated files were
 copied by a later packaging tool. Inspect the final ZIP or container image and
-confirm that `.orcha/dist/manifest.json` is present.
+confirm that `.orcha/dist/manifest.json` and `.orcha/dist/actions/` are
+present.
+
+Browser, Next.js, React Native, and esbuild apps use their Orcha plugin. The
+plugin build is self-contained. A server in the same project still needs
+`orchajs build` and the deployed `.orcha/dist` directory. On the Next.js
+edge runtime, sessions stay in memory for the life of the process; use cloud
+storage when a session must survive across requests.
 
 ## Registry
 
@@ -672,7 +688,7 @@ metrics, and thresholds:
   "instructions": "Judge the complete response using only confirmed evidence recorded in the session.",
   "enabled": true,
   "provider": "openai",
-  "model": "gpt-5-mini",
+  "model": "gpt-5.4-mini",
   "metrics": [
     {
       "name": "groundedness",
@@ -1087,8 +1103,9 @@ number. A conversational `resume(...content)` starts a new run number.
 3. Direct child folders under `actions/`, `skills/`, `tests/`, and
    `evaluations/` are discovered automatically. Items with `"enabled": false`
    remain inactive.
-4. Local action source is bundled and SHA-256 hashed. Production bundles keep
-   only provider adapters required by agents and enabled evaluations.
+4. Local action source is bundled and SHA-256 hashed. The Node build writes
+   each unique action once under `.orcha/dist/actions/`. Production bundles
+   keep only provider adapters required by agents and enabled evaluations.
 5. Invalid paths, duplicate model-facing names, missing files, unsupported
    configuration values, and missing schema objects fail before execution.
    Concrete action arguments and outputs are validated against their schemas

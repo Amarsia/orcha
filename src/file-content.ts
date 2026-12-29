@@ -1,5 +1,6 @@
 import { OrchaError } from "./errors.js";
 import { assertSupportedLocalFile } from "./file-parser.js";
+import { requireNodeFileAccess } from "./runtime/file-access.js";
 import type { LocalFileContent } from "./types.js";
 
 export const INLINE_BLOB_URI_PREFIX = "orcha-blob://";
@@ -259,8 +260,9 @@ export async function readLocalFileContent(
     );
   }
 
-  const fsModule = "node:fs/promises";
-  const { readFile, stat } = await import(fsModule);
+  const {
+    fs: { readFile, stat },
+  } = requireNodeFileAccess(content.filePath);
   let fileStats: { mtimeMs: number; size: number };
   try {
     fileStats = await stat(content.filePath);

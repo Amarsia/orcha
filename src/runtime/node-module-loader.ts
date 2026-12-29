@@ -2,6 +2,8 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// These paths are only known at runtime. `turbopackIgnore` stops Turbopack
+// from failing the build while trying to bundle them.
 const runtimeRequire = createRequire(import.meta.url);
 const runtimeImport = new Function(
   "specifier",
@@ -70,7 +72,7 @@ function resolveFromHostRoots(
 export function requireRuntimeModule<T>(
   specifierSegments: string[],
 ): T {
-  return runtimeRequire(specifierSegments.join("/")) as T;
+  return runtimeRequire(/* turbopackIgnore: true */ specifierSegments.join("/")) as T;
 }
 
 /**
@@ -81,6 +83,44 @@ export async function importRuntimeModule<T>(
   specifierSegments: string[],
 ): Promise<T> {
   return await runtimeImport(specifierSegments.join("/")) as T;
+}
+
+/** Loads a generated CommonJS file by absolute path, using Node's cache. */
+export function requireFile<T>(path: string): T {
+  return runtimeRequire(/* turbopackIgnore: true */ path) as T;
+}
+
+/**
+ * Creates a require() that resolves from the application first, then from the
+ * given file, so compiled actions use the application's own libraries.
+ */
+export function createHostRequire(
+  projectRoot: string | undefined,
+  filePath: string,
+): NodeJS.Require {
+  const fileRequire = createRequire(filePath);
+  if (!projectRoot) {
+    return fileRequire;
+  }
+  const projectRequire = createRequire(resolve(projectRoot, "package.json"));
+  const resolveModule = (
+    specifier: string,
+    options?: { paths?: string[] },
+  ): string => {
+    try {
+      return projectRequire.resolve(specifier, options);
+    } catch (error) {
+      if (!isModuleNotFoundError(error)) {
+        throw error;
+      }
+      return fileRequire.resolve(specifier, options);
+    }
+  };
+  return Object.assign(
+    (specifier: string) => projectRequire(/* turbopackIgnore: true */ resolveModule(specifier)),
+    projectRequire,
+    { resolve: Object.assign(resolveModule, projectRequire.resolve) },
+  ) as NodeJS.Require;
 }
 
 /**
@@ -94,7 +134,7 @@ export function requireOptionalModule<T>(
   preferredRoots: readonly (string | undefined)[] = [],
 ): T {
   try {
-    return runtimeRequire(specifier) as T;
+    return runtimeRequire(/* turbopackIgnore: true */ specifier) as T;
   } catch (originalError) {
     if (!isModuleNotFoundError(originalError)) {
       throw originalError;
@@ -103,7 +143,7 @@ export function requireOptionalModule<T>(
     if (!resolvedPath) {
       throw originalError;
     }
-    return runtimeRequire(resolvedPath) as T;
+    return runtimeRequire(/* turbopackIgnore: true */ resolvedPath) as T;
   }
 }
 

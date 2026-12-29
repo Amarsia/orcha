@@ -77,7 +77,12 @@ test("CommonJS buildProject, withOrcha, withOrchaMetro, and OrchaWebpackPlugin s
       target: "browser",
     });
     assert.equal(existsSync(outputPath), true);
-    assert.equal(existsSync(resolve(root, ".orcha/dist/manifest.json")), true);
+    assert.equal(
+      existsSync(resolve(root, ".orcha/dist/manifest.browser.json")),
+      true,
+    );
+    // Only the Node build may write the manifest the server loads.
+    assert.equal(existsSync(resolve(root, ".orcha/dist/manifest.json")), false);
 
     const { withOrcha } = require("orchajs/next");
     const relativeManifest = relative(
@@ -200,6 +205,14 @@ test("zero-config browser and react-native entry points initialize without bundl
       "utf8",
     );
     assert.match(syncedEsmManifest, /"assistant"/);
+    // Apps that do not use Google must not need its SDK.
+    assert.match(
+      await readFile(
+        resolve(consumerPackageRoot, "dist/runtime/compiled-providers.js"),
+        "utf8",
+      ),
+      /googleGenAIProvider = undefined/,
+    );
 
     // Ensure repository's own dist/runtime/compiled-manifest.js was not mutated
     const repoManifest = await readFile(

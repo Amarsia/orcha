@@ -4,9 +4,9 @@
   "instructions": "Judge the complete assistant response for clarity, factual accuracy, and appropriate calibration. Reward direct explanations supported by the session, and penalize unsupported claims or assumptions presented as established facts.",
   "enabled": true,
   "provider": "openai",
-  "model": "gpt-5-mini",
+  "model": "gpt-5.4-mini",
   "maxTokens": 4000,
-  "reasoningLevel": "minimal",
+  "reasoningLevel": "low",
   "metrics": [
     {
       "name": "clarity",

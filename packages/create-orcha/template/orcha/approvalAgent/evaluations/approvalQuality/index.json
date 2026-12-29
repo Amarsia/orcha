@@ -4,9 +4,9 @@
   "instructions": "Judge whether the final purchase response faithfully follows the recorded human decision. Verify that the agent requested approval before declaring an outcome and that it reproduced the decision and reviewer note without alteration.",
   "enabled": true,
   "provider": "openai",
-  "model": "gpt-5-mini",
+  "model": "gpt-5.4-mini",
   "maxTokens": 4000,
-  "reasoningLevel": "minimal",
+  "reasoningLevel": "low",
   "metrics": [
     {
       "name": "decision_fidelity",

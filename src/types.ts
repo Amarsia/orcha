@@ -332,11 +332,23 @@ export interface ActionConfiguration {
   sideEffect?: boolean;
 }
 
+/** A compiled native action: returns the exported function when called. */
+export type ActionFactory = (require: (id: string) => any) => unknown;
+
 export interface CompiledActionManifest
   extends Omit<ActionConfiguration, "execution"> {
   execution: "client" | "local";
   directoryName: string;
+  /** Compiled code as text: during builds, and for sandboxed actions. */
   source?: string;
+  /** @internal Compiled function built into bundled output. */
+  factory?: ActionFactory;
+  /** Compiled module, relative to the manifest until the runtime loads it. */
+  file?: string;
+  /** Libraries the compiled module loads from the application. */
+  libraries?: string[];
+  /** @internal Application root used to resolve `libraries`. */
+  moduleRoot?: string;
   sourceHash?: string;
 }
 

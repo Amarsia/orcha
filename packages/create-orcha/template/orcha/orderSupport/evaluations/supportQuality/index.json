@@ -4,9 +4,9 @@
   "instructions": "Judge whether the order guidance is fully grounded in recorded lookup results and gives the customer a useful confirmed next step. Do not reward invented delivery estimates, unsupported shipment claims, or operational promises absent from the session.",
   "enabled": true,
   "provider": "openai",
-  "model": "gpt-5-mini",
+  "model": "gpt-5.4-mini",
   "maxTokens": 4000,
-  "reasoningLevel": "minimal",
+  "reasoningLevel": "low",
   "metrics": [
     {
       "name": "groundedness",

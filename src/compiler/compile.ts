@@ -5,9 +5,17 @@ import {
   readdirSync,
   statSync,
 } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import type { Metafile } from "esbuild";
 import { isBuiltInProvider } from "../providers/catalog.js";
-import { requireOptionalModule } from "../runtime/node-module-loader.js";
+import { attachActionFiles } from "../runtime/action-files.js";
+import { COMPILED_MANIFEST_PATH } from "../runtime/manifest-path.js";
+import {
+  emitActionFiles,
+  loadEsbuildSync,
+  writeEmittedProject,
+} from "./action-files.js";
+import type { ActionEntry } from "./action-files.js";
 import type {
   AgentConfiguration,
   AgentRegistration,
@@ -25,12 +33,61 @@ import type {
   SubagentRegistration,
 } from "../types.js";
 
+interface ActionCompilation {
+  runtime: "native" | "sandbox";
+  target: "node" | "browser" | "react-native";
+  /** Compiled output by entry path, so shared agents compile only once. */
+  compiled: Map<string, { source: string; sourceHash: string }>;
+  entries: Map<string, ActionEntry>;
+}
+
+/**
+ * Compiles a project for the local Node runtime and writes its action files.
+ * Falls back to inline code when the output directory is not writable.
+ */
+export function compileNodeProject(
+  registrations: Record<string, AgentRegistration>,
+  projectRoot: string,
+  actionRuntime: "native" | "sandbox" = "native",
+): { bundle: CompiledBundle; inlineBundle: CompiledBundle } {
+  const actionEntries = new Map<string, ActionEntry>();
+  const inlineBundle = compileRegistry(
+    registrations,
+    resolve(projectRoot, "orcha"),
+    actionRuntime,
+    "node",
+    actionEntries,
+  );
+  const project = emitActionFiles({
+    projectRoot,
+    bundle: inlineBundle,
+    actionEntries,
+  });
+  const directory = dirname(resolve(projectRoot, COMPILED_MANIFEST_PATH));
+  try {
+    writeEmittedProject(directory, project);
+  } catch {
+    return { bundle: inlineBundle, inlineBundle };
+  }
+  return {
+    bundle: attachActionFiles(project.bundle, directory, projectRoot),
+    inlineBundle,
+  };
+}
+
 export function compileRegistry(
   registrations: Record<string, AgentRegistration>,
   registryRoot: string,
   actionRuntime: "native" | "sandbox" = "native",
   target: "node" | "browser" | "react-native" = "node",
+  actionEntries: Map<string, ActionEntry> = new Map(),
 ): CompiledBundle {
+  const actionCompilation: ActionCompilation = {
+    runtime: actionRuntime,
+    target,
+    compiled: new Map(),
+    entries: actionEntries,
+  };
   if (
     !registrations ||
     typeof registrations !== "object" ||
@@ -131,8 +188,7 @@ export function compileRegistry(
       normalized.path,
       effectiveMcp,
       registryRoot,
-      actionRuntime,
-      target,
+      actionCompilation,
     );
     return Object.freeze({
       ...parent,
@@ -278,8 +334,7 @@ function compileAgent(
   registeredPath: string,
   mcpRegistration: McpRegistration,
   registryRoot: string,
-  actionRuntime: "native" | "sandbox",
-  target: "node" | "browser" | "react-native",
+  actionCompilation: ActionCompilation,
 ): CompiledAgentManifest {
     const name = key;
 
@@ -432,8 +487,7 @@ function compileAgent(
       actions: compileActions(
         name,
         sourceDirectory,
-        actionRuntime,
-        target,
+        actionCompilation,
       ),
       skills: compileSkills(name, sourceDirectory),
       evaluations: compileEvaluations(name, sourceDirectory),
@@ -441,7 +495,7 @@ function compileAgent(
         name,
         mcpRegistration,
         registryRoot,
-        target,
+        actionCompilation.target,
       ),
       subagentPolicy: configuration.subagents
         ? Object.freeze({ ...configuration.subagents })
@@ -591,8 +645,7 @@ function validateMcpServerConfiguration(
 function compileActions(
   agentName: string,
   sourceDirectory: string,
-  actionRuntime: "native" | "sandbox",
-  target: "node" | "browser" | "react-native",
+  actionCompilation: ActionCompilation,
 ): Record<string, CompiledActionManifest> {
   const actionsDirectory = resolve(sourceDirectory, "actions");
   if (!existsSync(actionsDirectory)) {
@@ -716,8 +769,7 @@ function compileActions(
             agentName,
             entry,
             actionsDirectory,
-            actionRuntime,
-            target,
+            actionCompilation,
           )
         : undefined;
     actions[configuration.name] = Object.freeze({
@@ -1000,28 +1052,17 @@ function validateEvaluationConfiguration(
   }
 }
 
-function loadEsbuildSync(): typeof import("esbuild").buildSync {
-  try {
-    const esbuildModule = requireOptionalModule<typeof import("esbuild")>(
-      "esbuild",
-    );
-    return esbuildModule.buildSync;
-  } catch (error) {
-    throw new Error(
-      'Compiling local actions on the fly requires "esbuild". Install it with "npm install --save-dev esbuild" or run "npx orchajs build" before deploying.',
-      { cause: error },
-    );
-  }
-}
-
 function compileLocalAction(
   agentName: string,
   directoryName: string,
   actionsDirectory: string,
-  actionRuntime: "native" | "sandbox",
-  target: "node" | "browser" | "react-native",
+  compilation: ActionCompilation,
 ): { source: string; sourceHash: string } {
   const entryPath = resolve(actionsDirectory, directoryName, "index.js");
+  const existing = compilation.compiled.get(entryPath);
+  if (existing) {
+    return existing;
+  }
   if (!existsSync(entryPath)) {
     throw new Error(
       `Local action "${agentName}/${directoryName}" requires index.js.`,
@@ -1030,6 +1071,7 @@ function compileLocalAction(
 
   const buildSync = loadEsbuildSync();
   let output: string;
+  let metafile: Metafile;
   try {
     const result = buildSync({
       entryPoints: [entryPath],
@@ -1038,13 +1080,15 @@ function compileLocalAction(
       format: "iife",
       globalName: "__orchaActionModule",
       platform:
-        actionRuntime === "native" && target === "node"
+        compilation.runtime === "native" && compilation.target === "node"
           ? "node"
           : "browser",
       target: "es2022",
+      metafile: true,
       logLevel: "silent",
     });
     output = result.outputFiles[0]?.text ?? "";
+    metafile = result.metafile;
   } catch (error) {
     throw new Error(
       `Local action "${agentName}/${directoryName}" could not be bundled.`,
@@ -1057,10 +1101,19 @@ function compileLocalAction(
     );
   }
 
-  return {
+  // Hashing the fully bundled code keeps hashes stable for stored sessions,
+  // even when libraries are left out of the emitted action file.
+  const compiled = {
     source: output,
     sourceHash: createHash("sha256").update(output).digest("hex"),
   };
+  compilation.compiled.set(entryPath, compiled);
+  compilation.entries.set(compiled.sourceHash, {
+    entryPath,
+    metafile,
+    workingDirectory: process.cwd(),
+  });
+  return compiled;
 }
 
 export function serializeBundle(bundle: CompiledBundle): string {

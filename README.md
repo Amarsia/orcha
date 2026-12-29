@@ -250,7 +250,8 @@ if (result.status === "completed") {
    - **Expo (`metro.config.js`)**: `withOrchaExpo(getDefaultConfig(__dirname))` from `orchajs/expo` + `@react-native-async-storage/async-storage`
    - **Bare React Native (`metro.config.js`)**: `withOrchaMetro(getDefaultConfig(__dirname))` from `orchajs/metro` + `@react-native-async-storage/async-storage`
    - **esbuild / Serverless**: `orchaPlugin()` from `orchajs/esbuild`, or `orchajs/serverless` after `serverless-esbuild`
-   - **Unbundled `tsc` production builds**: run `npx orchajs build`, ship `.orcha/dist/**`, and set `NODE_ENV=production` or `ORCHA_USE_BUILD=1`.
+   - **Unbundled `tsc` production builds**: run `npx orchajs build` and ship the whole `.orcha/dist` directory, including `actions/`. Copying only `manifest.json` fails at startup. When libraries load from `node_modules`, ship `node_modules` too. If the deploy reinstalls `node_modules` after the build, copy `.orcha/dist` again. Set `NODE_ENV=production` or `ORCHA_USE_BUILD=1`.
+   - **Next.js edge runtime**: sessions stay in memory for the life of the process. Use cloud storage when a session must survive across requests.
 6. **Respect browser & mobile boundaries:** Browser and React Native builds support `openai`, `anthropic`, `deepseek`, `googlegenai`, and `amarsia.inference: true`. `bedrock`, `vertexai`, `actions.runtime: "sandbox"`, and `stdio` MCP connections are Node.js-only.
 7. **Node.js version:** Requires Node.js `>=18.20.8` (`>=20` for `googlegenai` and `vertexai`).
 8. **Await `execution.evaluations` in short-lived scripts:** `execution.result` resolves immediately without waiting for async LLM judges; `await execution.evaluations` if your CLI script or job exits right after.

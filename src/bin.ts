@@ -10,7 +10,7 @@ import {
   runPackageManager,
 } from "./package-manager.js";
 
-const TOOLING_PACKAGES = ["@orchajs/playground-ui@^0.2.5"] as const;
+const TOOLING_PACKAGES = ["@orchajs/playground-ui@^0.3.0"] as const;
 const BOOTSTRAP_ENV = "ORCHA_TOOLING_BOOTSTRAPPED";
 
 void run();

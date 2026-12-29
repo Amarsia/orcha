@@ -3,7 +3,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadBuildTool, prepareBuildTooling } from "./build-tooling.js";
-import { compileRegistry } from "./compiler/compile.js";
+import { compileNodeProject } from "./compiler/compile.js";
 import { loadProjectEnvironment } from "./env.js";
 import { orcha } from "./orcha.js";
 import {
@@ -15,13 +15,13 @@ import {
 import { setRegistryCompiler } from "./runtime/compiler-hook.js";
 
 export async function loadProject(projectRoot: string): Promise<void> {
-  setRegistryCompiler((configuration, compilerProjectRoot) =>
-    compileRegistry(
-      configuration.agents,
-      resolve(compilerProjectRoot, "orcha"),
-      configuration.actions?.runtime ?? "native",
-      "node",
-    ),
+  setRegistryCompiler(
+    (configuration, compilerProjectRoot) =>
+      compileNodeProject(
+        configuration.agents,
+        compilerProjectRoot,
+        configuration.actions?.runtime ?? "native",
+      ).bundle,
   );
   const registryPath = resolve(projectRoot, "orcha/index.ts");
   if (!existsSync(registryPath)) {

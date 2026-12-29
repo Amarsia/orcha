@@ -41,7 +41,7 @@ in the interface.
 
 ```bash
 npm run dev          # built-in playground with hot reload
-npm run build        # production agent bundle only
+npm run build        # production build in .orcha/dist, including actions/
 npm test             # run all registered agent tests
 npm run orcha:dev    # validate and watch the Orcha registry
 npm run orcha:test   # run registered agent tests

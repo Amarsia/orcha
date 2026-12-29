@@ -14,6 +14,11 @@ import type {
 export interface DependencySpec {
   packageName: string;
   installSpec: string;
+  /**
+   * What the installed check resolves, for packages whose root cannot be
+   * resolved. Defaults to `packageName`.
+   */
+  importSpecifier?: string;
 }
 
 const providerDependencies = {
@@ -35,6 +40,7 @@ const mcpDependencies: readonly DependencySpec[] = [
   {
     packageName: "@modelcontextprotocol/sdk",
     installSpec: "@modelcontextprotocol/sdk@1.32.1",
+    importSpecifier: "@modelcontextprotocol/sdk/client",
   },
   {
     packageName: "zod",
@@ -156,7 +162,7 @@ async function ensureMissingDependencies(
   const missing = candidates.filter(
     (dependency) =>
       !declaredPackages.has(dependency.packageName) ||
-      !isInstalled(dependency.packageName, projectRoot),
+      !isInstalled(dependency, projectRoot),
   );
   if (missing.length === 0) {
     return;
@@ -234,12 +240,12 @@ function allCompiledAgents(
 }
 
 function isInstalled(
-  packageName: string,
+  { packageName, importSpecifier = packageName }: DependencySpec,
   projectRoot: string,
 ): boolean {
   try {
     createRequire(resolve(projectRoot, "package.json")).resolve(
-      packageName,
+      importSpecifier,
     );
     return true;
   } catch {
