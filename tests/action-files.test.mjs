@@ -250,7 +250,7 @@ test("keeps sandboxed action code as text for bundle.js", async () => {
   });
 });
 
-test("bundle.js keeps action names and survives an app's own bundling", async () => {
+test("bundle.js keeps action names when an app minifies it", async () => {
   await withProject(async (root) => {
     await writeFile(
       resolve(root, "orcha/parser/actions/parse/index.js"),

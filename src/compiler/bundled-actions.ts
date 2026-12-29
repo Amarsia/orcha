@@ -6,10 +6,16 @@ export const ACTION_CODE_FUNCTION = "__orchaActionCode";
 
 /**
  * Splits action code out of a manifest so bundled output holds each unique
- * action once. Native actions become real functions. The sandbox evaluates source
- * text, so its actions stay strings.
+ * action once. The sandbox evaluates source text, so its actions stay strings.
+ *
+ * Native actions become real functions, so they run without `new Function`.
+ * Passing `toText` keeps them as strings instead: an app's minifier renames
+ * functions and classes, but cannot reach inside a string.
  */
-export function splitActionCode(bundle: CompiledBundle): {
+export function splitActionCode(
+  bundle: CompiledBundle,
+  toText?: (source: string) => string,
+): {
   bundle: CompiledBundle;
   code: string;
 } {
@@ -19,12 +25,16 @@ export function splitActionCode(bundle: CompiledBundle): {
     if (!source || !action.sourceHash) {
       return action;
     }
-    actions.set(
-      action.sourceHash,
-      bundle.actionRuntime === "sandbox"
-        ? JSON.stringify(source)
-        : `function (require) {\n${source}\nreturn __orchaActionModule.default;\n}`,
-    );
+    if (!actions.has(action.sourceHash)) {
+      actions.set(
+        action.sourceHash,
+        bundle.actionRuntime === "sandbox"
+          ? JSON.stringify(source)
+          : toText
+            ? JSON.stringify(toText(source))
+            : `function (require) {\n${source}\nreturn __orchaActionModule.default;\n}`,
+      );
+    }
     return reference;
   });
 

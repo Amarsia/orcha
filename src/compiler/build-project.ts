@@ -65,7 +65,11 @@ export async function buildProject(
     throw new Error('Missing "orcha/index.ts". Run "orchajs init" first.');
   }
   await prepareBuildTooling(projectRoot);
-  const { build: bundleEntry, transform: transformCode } = loadBuildTool(
+  const {
+    build: bundleEntry,
+    transform: transformCode,
+    transformSync: transformCodeSync,
+  } = loadBuildTool(
     "esbuild",
     projectRoot,
   );
@@ -210,17 +214,23 @@ export async function buildProject(
         inference: inferenceEnabled,
         cloudStorage: cloudStorageEnabled,
       });
-    const actions = splitActionCode(compiledBundle);
-    // Minified apart from the runtime so that identifiers are not renamed:
-    // actions keep their function and class names, and functions they send
-    // elsewhere stay free of esbuild helpers.
+    // Action code is minified apart from the runtime, without renaming: actions
+    // keep their function and class names, and functions they send elsewhere
+    // stay free of esbuild helpers.
+    const minifyActions = {
+      minifyWhitespace: true,
+      minifySyntax: true,
+      legalComments: "none" as const,
+    };
+    // A server app may minify bundle.js again, so its actions stay text.
+    const actions = splitActionCode(
+      compiledBundle,
+      target === "node"
+        ? (source) => transformCodeSync(source, minifyActions).code
+        : undefined,
+    );
     const actionCode = (
-      await transformCode(actions.code, {
-        format: "esm",
-        minifyWhitespace: true,
-        minifySyntax: true,
-        legalComments: "none",
-      })
+      await transformCode(actions.code, { format: "esm", ...minifyActions })
     ).code;
     const attachPath = resolve(
       compilerDirectory,
