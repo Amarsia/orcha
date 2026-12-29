@@ -3,6 +3,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+// Internal modules are imported directly, without the Node runtime.
+import "../dist/runtime/file-access-node.js";
 import { createAmarsiaInferenceGenerator } from "../dist/amarsia/inference.js";
 import { RuntimeAgent } from "../dist/runtime/agent.js";
 import { CloudSessionStore } from "../dist/storage/cloud.js";

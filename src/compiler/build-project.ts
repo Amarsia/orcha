@@ -303,7 +303,12 @@ export async function buildProject(
       manifestFile: manifestFileName(target),
     });
     setGlobalCompiledManifest(compiledBundle);
-    syncInstalledPackage(projectRoot, target, project, actions, clean);
+    syncInstalledPackage(projectRoot, target, {
+      project,
+      actions,
+      providers: includedProviders,
+      clean,
+    });
     if (target === "node") {
       options.onActionsWritten?.(project);
     }
@@ -328,10 +333,14 @@ export async function buildProject(
 function syncInstalledPackage(
   projectRoot: string,
   target: "node" | "browser" | "react-native",
-  project: EmittedProject,
-  actions: ReturnType<typeof splitActionCode>,
-  clean: boolean,
+  output: {
+    project: EmittedProject;
+    actions: ReturnType<typeof splitActionCode>;
+    providers: string[];
+    clean: boolean;
+  },
 ): void {
+  const { project, actions, providers, clean } = output;
   try {
     const packageDirectory = ownedPackageDirectory(projectRoot);
     if (!packageDirectory) {
@@ -353,6 +362,19 @@ function syncInstalledPackage(
     writeFileAtomically(
       resolve(packageDirectory, "dist-cjs/runtime/compiled-manifest.js"),
       `"use strict";\nconst { attachActionCode } = require("./bundled-actions.js");\nexports.compiledManifest = ${manifest};\n${actions.code}`,
+    );
+    const google = providers.includes("googlegenai");
+    writeFileAtomically(
+      resolve(packageDirectory, "dist/runtime/compiled-providers.js"),
+      google
+        ? 'export { googleGenAIProvider } from "../providers/google-genai.js";\n'
+        : "export const googleGenAIProvider = undefined;\n",
+    );
+    writeFileAtomically(
+      resolve(packageDirectory, "dist-cjs/runtime/compiled-providers.js"),
+      google
+        ? '"use strict";\nexports.googleGenAIProvider = require("../providers/google-genai.js").googleGenAIProvider;\n'
+        : '"use strict";\nexports.googleGenAIProvider = undefined;\n',
     );
   } catch {
     // Read-only installs, such as Yarn PnP, rely on .orcha/dist instead.

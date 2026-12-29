@@ -1,4 +1,5 @@
 import { OrchaError } from "../errors.js";
+import "../runtime/file-access-node.js";
 import { importRuntimeModule } from "../runtime/node-module-loader.js";
 import type { ProviderName } from "../types.js";
 import {

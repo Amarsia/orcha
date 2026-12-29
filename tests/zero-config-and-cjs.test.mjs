@@ -205,6 +205,14 @@ test("zero-config browser and react-native entry points initialize without bundl
       "utf8",
     );
     assert.match(syncedEsmManifest, /"assistant"/);
+    // Apps that do not use Google must not need its SDK.
+    assert.match(
+      await readFile(
+        resolve(consumerPackageRoot, "dist/runtime/compiled-providers.js"),
+        "utf8",
+      ),
+      /googleGenAIProvider = undefined/,
+    );
 
     // Ensure repository's own dist/runtime/compiled-manifest.js was not mutated
     const repoManifest = await readFile(

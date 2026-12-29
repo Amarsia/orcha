@@ -346,6 +346,14 @@ test("browser output runs actions without evaluating text", async () => {
       await readFile(bundlePath, "utf8"),
       /__orchaActionModule\.default;`/,
     );
+    // Bundlers without Node support reject these even when they never run.
+    for (const target of ["browser", "react-native"]) {
+      const path = await buildProject({ projectRoot: root, target });
+      assert.doesNotMatch(
+        await readFile(path, "utf8"),
+        /(?:\bimport\(|\brequire\(|\bfrom\s*)["']node:/,
+      );
+    }
 
     const outfile = resolve(root, "browser.mjs");
     await writeFile(outfile, await readFile(bundlePath, "utf8"), "utf8");

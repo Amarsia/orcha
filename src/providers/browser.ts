@@ -1,4 +1,5 @@
 import { OrchaError } from "../errors.js";
+import { googleGenAIProvider } from "../runtime/compiled-providers.js";
 import type { ProviderName } from "../types.js";
 import type {
   ProviderAdapter,
@@ -17,8 +18,15 @@ const loaders: Partial<
     import("./anthropic.js").then((module) => module.anthropicProvider),
   deepseek: () =>
     import("./deepseek.js").then((module) => module.deepSeekProvider),
-  googlegenai: () =>
-    import("./google-genai.js").then((module) => module.googleGenAIProvider),
+  googlegenai: async () => {
+    if (!googleGenAIProvider) {
+      throw new OrchaError(
+        "provider_error",
+        'The "googlegenai" provider is not in this build. Run "npx orchajs build" again.',
+      );
+    }
+    return googleGenAIProvider;
+  },
   openai: () =>
     import("./openai.js").then((module) => module.openAIProvider),
 };
