@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { CompiledActionManifest, CompiledBundle } from "../types.js";
 import { mapBundleActions } from "./map-actions.js";
@@ -14,6 +14,7 @@ export function attachActionFiles(
   projectRoot: string,
 ): CompiledBundle {
   const missingLibraries = new Map<string, Set<string>>();
+  const sources = new Map<string, string>();
   const attachAction = (
     action: CompiledActionManifest,
   ): CompiledActionManifest => {
@@ -25,6 +26,12 @@ export function attachActionFiles(
       throw new Error(
         `ORCHA_ACTION_FILE_MISSING: Action "${action.name}" was compiled to "${file}", but that file is not in this deployment. Run "npx orchajs build" and deploy the whole "${directory}" directory.`,
       );
+    }
+    if (bundle.actionRuntime === "sandbox") {
+      const source = sources.get(file) ?? readFileSync(file, "utf8");
+      sources.set(file, source);
+      const { file: _file, ...reference } = action;
+      return { ...reference, source };
     }
     const hostRequire = createHostRequire(projectRoot, file);
     for (const library of action.libraries ?? []) {

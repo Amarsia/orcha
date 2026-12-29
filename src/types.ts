@@ -339,9 +339,9 @@ export interface CompiledActionManifest
   extends Omit<ActionConfiguration, "execution"> {
   execution: "client" | "local";
   directoryName: string;
-  /** Inline compiled code, used by browser, React Native, and sandbox builds. */
+  /** Compiled code as text: during builds, and for sandboxed actions. */
   source?: string;
-  /** @internal Compiled function built into `bundle.js`. */
+  /** @internal Compiled function built into bundled output. */
   factory?: ActionFactory;
   /** Compiled module, relative to the manifest until the runtime loads it. */
   file?: string;

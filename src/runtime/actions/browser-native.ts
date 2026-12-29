@@ -11,19 +11,18 @@ export async function executeNativeAction(
   parameters: Record<string, unknown>,
   context: LocalActionContext,
 ): Promise<unknown> {
-  if (!action.source) {
-    throw new Error(`Action "${action.name}" has no compiled source.`);
-  }
-  if (/\brequire\s*\(/.test(action.source)) {
+  if (!action.factory) {
     throw new Error(
-      `Browser action "${action.name}" contains a Node.js require() call. Rebuild it for the browser target.`,
+      `Action "${action.name}" has no compiled code. Run "npx orchajs build" again.`,
     );
   }
 
-  const loadAction = new Function(
-    `"use strict";\n${action.source}\nreturn __orchaActionModule.default;`,
-  ) as () => unknown;
-  const executable = loadAction();
+  // Runs as built code, so it works where `new Function` is not allowed.
+  const executable = action.factory((specifier) => {
+    throw new Error(
+      `Browser action "${action.name}" requires "${specifier}", which is only available in Node.js.`,
+    );
+  });
   if (typeof executable !== "function") {
     throw new Error(
       `Action "${action.name}" index.js must export a default function.`,

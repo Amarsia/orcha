@@ -25,6 +25,7 @@ import {
   writeEmittedProject,
 } from "../dist/compiler/action-files.js";
 import { attachActionFiles } from "../dist/runtime/action-files.js";
+import { executeNativeAction as executeBrowserAction } from "../dist/runtime/actions/browser-native.js";
 import { executeNativeAction } from "../dist/runtime/actions/native.js";
 import { attachActionCode } from "../dist/runtime/bundled-actions.js";
 
@@ -287,6 +288,71 @@ test("bundle.js keeps action names and survives an app's own bundling", async ()
     orcha.init({ providers: { openai: "test-key" }, agents: registrations });
     const action = orcha.getCompiledBundle().agents.parser.actions.parse;
     assert.equal(await executeNativeAction(action, {}, {}), "ParseError");
+    await orcha.close();
+  });
+});
+
+test("writes a shared sandboxed action once and loads it at startup", async () => {
+  await withProject(async (root) => {
+    const inline = compileRegistry(
+      registrations,
+      resolve(root, "orcha"),
+      "sandbox",
+    );
+    const actionEntries = new Map();
+    const project = emitActionFiles({
+      projectRoot: root,
+      bundle: inline,
+      actionEntries,
+    });
+    assert.equal(project.files.size, 1);
+    assert.doesNotMatch(JSON.stringify(project.bundle), /COMMON_LIBRARY_CODE/);
+
+    const directory = resolve(root, ".orcha/dist");
+    writeEmittedProject(directory, project);
+    const attached = attachActionFiles(project.bundle, directory, root);
+    assert.equal(
+      attached.agents.coordinator.subagents.parser.actions.parse.source,
+      inline.agents.parser.actions.parse.source,
+    );
+  });
+});
+
+test("browser output runs actions without evaluating text", async () => {
+  await withProject(async (root) => {
+    await writeFile(
+      resolve(root, "orcha/parser/actions/parse/index.js"),
+      "class ParseError {}\nexport default () => new ParseError().constructor.name;\n",
+      "utf8",
+    );
+    await writeFile(
+      resolve(root, "orcha/index.ts"),
+      [
+        'import { orcha } from "orchajs";',
+        `orcha.init({ providers: { openai: "test-key" }, agents: ${JSON.stringify(registrations)} });`,
+      ].join("\n"),
+      "utf8",
+    );
+    await symlink(
+      fileURLToPath(new URL("..", import.meta.url)),
+      resolve(root, "node_modules/orchajs"),
+      "dir",
+    );
+    const bundlePath = await buildProject({
+      projectRoot: root,
+      target: "browser",
+    });
+    assert.doesNotMatch(
+      await readFile(bundlePath, "utf8"),
+      /__orchaActionModule\.default;`/,
+    );
+
+    const outfile = resolve(root, "browser.mjs");
+    await writeFile(outfile, await readFile(bundlePath, "utf8"), "utf8");
+    const { orcha } = await import(pathToFileURL(outfile).href);
+    orcha.init({ providers: { openai: "test-key" }, agents: registrations });
+    const action = orcha.getCompiledBundle().agents.parser.actions.parse;
+    assert.equal(await executeBrowserAction(action, {}, {}), "ParseError");
     await orcha.close();
   });
 });

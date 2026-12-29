@@ -210,34 +210,22 @@ export async function buildProject(
         inference: inferenceEnabled,
         cloudStorage: cloudStorageEnabled,
       });
-    // Browser and React Native output is still inline.
-    const nodeActions =
-      target === "node" ? splitActionCode(compiledBundle) : undefined;
-    let compiledBundleSource = [
-      `const compiledBundle = ${JSON.stringify(compiledBundle)};`,
-    ];
-    let actionCode: string | undefined;
-    if (nodeActions) {
-      // Minified apart from the runtime so that identifiers are not renamed:
-      // actions keep their function and class names, and functions they send
-      // elsewhere stay free of esbuild helpers.
-      actionCode = (
-        await transformCode(nodeActions.code, {
-          format: "esm",
-          minifyWhitespace: true,
-          minifySyntax: true,
-          legalComments: "none",
-        })
-      ).code;
-      const attachPath = resolve(
-        compilerDirectory,
-        "../runtime/bundled-actions.js",
-      ).replaceAll("\\", "/");
-      compiledBundleSource = [
-        `import { attachActionCode } from ${JSON.stringify(attachPath)};`,
-        `const compiledBundle = attachActionCode(${JSON.stringify(nodeActions.bundle)}, ${ACTION_CODE_FUNCTION}());`,
-      ];
-    }
+    const actions = splitActionCode(compiledBundle);
+    // Minified apart from the runtime so that identifiers are not renamed:
+    // actions keep their function and class names, and functions they send
+    // elsewhere stay free of esbuild helpers.
+    const actionCode = (
+      await transformCode(actions.code, {
+        format: "esm",
+        minifyWhitespace: true,
+        minifySyntax: true,
+        legalComments: "none",
+      })
+    ).code;
+    const attachPath = resolve(
+      compilerDirectory,
+      "../runtime/bundled-actions.js",
+    ).replaceAll("\\", "/");
     await writeFile(
       productionEntryPath,
       [
@@ -245,13 +233,14 @@ export async function buildProject(
         `import { ${runtimePlatformExport(target)} as runtimePlatform } from ${JSON.stringify(runtimePlatformPath)};`,
         `import { createProviderResponseGenerator } from ${JSON.stringify(providerDispatcherPath)};`,
         `export * from ${JSON.stringify(runtimeEntryPath)};`,
+        `import { attachActionCode } from ${JSON.stringify(attachPath)};`,
         nodeStorageExports,
         providerRuntimeSource,
         platformActionRuntimeSource,
         mcpRuntimeSource,
         optionalFeatureRuntimeSource,
         sandboxRuntimeSource,
-        ...compiledBundleSource,
+        `const compiledBundle = attachActionCode(${JSON.stringify(actions.bundle)}, ${ACTION_CODE_FUNCTION}());`,
         "const generateProviderResponse = createProviderResponseGenerator(includedProviders);",
         "export const orcha = createOrcha(() => compiledBundle, generateProviderResponse, runtimePlatform);",
         "export default orcha;",
@@ -272,7 +261,7 @@ export async function buildProject(
             ? ["chrome110", "firefox110", "safari16"]
             : "es2022",
       minify: true,
-      ...(actionCode ? { footer: { js: actionCode } } : {}),
+      footer: { js: actionCode },
       legalComments: "none",
       define: {
         "process.env.ORCHA_INCLUDE_SANDBOX": JSON.stringify(
@@ -298,7 +287,7 @@ export async function buildProject(
         : {}),
       logLevel: "silent",
     });
-    // Browser and React Native cannot load files, so their code stays inline.
+    // Browser and React Native cannot load files, so their code is bundled.
     const project: EmittedProject =
       target === "node"
         ? emitActionFiles({
@@ -307,14 +296,14 @@ export async function buildProject(
             actionEntries,
             libraries: options.libraries,
           })
-        : { bundle: compiledBundle, files: new Map(), libraries: "bundled" };
+        : { bundle: actions.bundle, files: new Map(), libraries: "bundled" };
     const clean = options.clean === true && target === "node";
     writeEmittedProject(dirname(manifestPath), project, {
       clean,
       manifestFile: manifestFileName(target),
     });
     setGlobalCompiledManifest(compiledBundle);
-    syncInstalledPackage(projectRoot, target, project, clean);
+    syncInstalledPackage(projectRoot, target, project, actions, clean);
     if (target === "node") {
       options.onActionsWritten?.(project);
     }
@@ -340,6 +329,7 @@ function syncInstalledPackage(
   projectRoot: string,
   target: "node" | "browser" | "react-native",
   project: EmittedProject,
+  actions: ReturnType<typeof splitActionCode>,
   clean: boolean,
 ): void {
   try {
@@ -355,14 +345,14 @@ function syncInstalledPackage(
       );
       return;
     }
-    const serialized = JSON.stringify(project.bundle);
+    const manifest = `attachActionCode(${JSON.stringify(actions.bundle)}, ${ACTION_CODE_FUNCTION}())`;
     writeFileAtomically(
       resolve(packageDirectory, "dist/runtime/compiled-manifest.js"),
-      `export const compiledManifest = ${serialized};\n`,
+      `import { attachActionCode } from "./bundled-actions.js";\nexport const compiledManifest = ${manifest};\n${actions.code}`,
     );
     writeFileAtomically(
       resolve(packageDirectory, "dist-cjs/runtime/compiled-manifest.js"),
-      `"use strict";\nexports.compiledManifest = ${serialized};\n`,
+      `"use strict";\nconst { attachActionCode } = require("./bundled-actions.js");\nexports.compiledManifest = ${manifest};\n${actions.code}`,
     );
   } catch {
     // Read-only installs, such as Yarn PnP, rely on .orcha/dist instead.

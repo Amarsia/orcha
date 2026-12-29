@@ -3,7 +3,8 @@
 Compile actions into real JavaScript files that import their libraries from
 `node_modules`, like a regular framework.
 
-**Status:** Phases 1 and 2 done, except the real Lambda test (after publish)
+**Status:** Phases 1 to 3 done, except the real Lambda test (after publish) and
+the Next.js edge runtime
 **Release:** next minor, 1.5.0. All phases are finished before publishing
 
 ## Why
@@ -43,7 +44,8 @@ does not carry compatibility code for older build output.
 - `orchajs build` also writes the output inside `node_modules/orchajs`, so it
   is deployed wherever the package is. The runtime checks `.orcha/dist` first.
   Workspace, linked and read-only installs use `.orcha/dist` only.
-- Browser, React Native, sandbox and `bundle.js` output stays self-contained.
+- Browser, React Native and `bundle.js` output stays self-contained. Sandboxed
+  actions are text files next to the manifest.
 - `withOrcha` keeps libraries bundled, because Next.js can leave them out of a
   deployment.
 
@@ -92,6 +94,9 @@ never loads `bundle.js`, which Phase 2 shrinks to 10.6 MB.
 
 - An app that minifies its own server bundle also renames functions and classes
   inside actions in `bundle.js`, as it does for the rest of the app.
+
+- Bundlers now process browser and React Native action code, so an app's
+  minifier renames functions and classes inside actions.
 
 ## Existing sessions must keep working
 
@@ -168,16 +173,30 @@ about 0.3 MB more and added a lot of complexity.
 
 ## Phase 3: Browser, React Native and sandbox
 
-- [ ] Include each unique action once
-- [ ] Use functions instead of strings for native browser actions
+- [x] Include each unique action once, as a function, in the browser and React
+      Native bundles and in the copy inside `node_modules/orchajs`
+- [x] Run browser actions without `new Function`; create the two optional
+      loaders' `new Function` only on use, so strict pages can load Orcha
+- [x] Import the browser action executor normally, so apps with no plugin can
+      run actions
+- [x] Store sandboxed actions once, as files `manifest.json` points to
+
+| Small app, one `pdf-lib` action, two agents | 1.4.0 | 1.5.0 |
+|---|---|---|
+| Vite / Webpack plugin output | 1.9 MB | 0.65 MB |
+| Expo iOS bundle | 2.03 MB | 0.75 MB |
+| Page with `script-src 'self'` | Blocked | Runs |
 
 **Test**
-- [ ] React with Vite
-- [ ] React with Webpack
-- [ ] Next.js client components, with Webpack and Turbopack
-- [ ] Next.js edge runtime
-- [ ] React Native with Metro, and Expo
-- [ ] Sandboxed actions, including permissions, timeout and memory limits
+- [x] React with Vite and with Webpack, and Vite with no plugin, in Chrome
+- [x] Next.js client components, Turbopack and Webpack
+- [ ] Next.js edge runtime: does not build on 1.4.0 or 1.5.0
+- [x] React Native with Expo: export, Hermes compile, action code run in Node.
+      No device, and no full agent run
+- [x] Sandboxed actions: a real run, and memory, timeout and network limits
+
+Some of these only build with workarounds, on both versions. See Existing
+bugs below.
 
 ## Phase 4: New user experience and release
 
@@ -189,6 +208,16 @@ about 0.3 MB more and added a lot of complexity.
 - [ ] Fresh-project test on every platform, then publish
 
 ---
+
+## Existing bugs found in testing
+
+All behave the same on 1.4.0. Not fixed yet.
+
+- The browser and React Native bundles import `node:fs/promises`, `node:path`
+  and others. Plain Webpack, Next.js with Webpack, and Metro cannot build them
+- Turbopack cannot build a client component that imports Orcha and is rendered
+  on the server
+- Without a plugin, Vite fails unless every provider SDK is installed
 
 ## Also in 1.5.0
 
@@ -217,3 +246,4 @@ about 0.3 MB more and added a lot of complexity.
 | 2026-12-29 | 1 | Five Hono templates and `amarsia-app` pass. Fixed: a browser build overwrote the Node manifest, so Next.js apps got no action files. Standalone Next.js now runs an action from its file |
 | 2026-12-29 | 1 | Dev reload, `create-orcha`, Node ESM and CommonJS, Bun, imitated deployments and the reported project pass. Both subagent battle cases also fail on 1.4.0 |
 | 2026-12-29 | 2 | Each action once in `bundle.js`. Fixed during testing: leaving the runtime unrenamed crashed a Hono template whose build adds its own `createRequire` import |
+| 2026-12-29 | 3 | Browser, React Native and sandbox output hold each action once. Three existing build bugs found |

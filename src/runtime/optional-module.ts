@@ -1,7 +1,8 @@
-const dynamicImport = new Function(
-  "specifier",
-  "return import(specifier)",
-) as (specifier: string) => Promise<unknown>;
+/** Hidden from bundlers, and created on use so pages that forbid eval load. */
+function dynamicImport(specifier: string): Promise<unknown> {
+  const load = new Function("specifier", "return import(specifier)");
+  return load(specifier) as Promise<unknown>;
+}
 
 function isModuleNotFoundError(error: unknown): boolean {
   if (!(error instanceof Error)) {

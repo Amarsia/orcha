@@ -95,11 +95,6 @@ export function emitActionFiles(options: {
   const { projectRoot, bundle, actionEntries } = options;
   const libraries = options.libraries ?? detectLibraryMode(projectRoot);
   const files = new Map<string, string>();
-  // The sandbox evaluates source text, so its actions stay inline.
-  if (bundle.actionRuntime === "sandbox") {
-    return { bundle, files, libraries };
-  }
-
   const declared = declaredDependencies(projectRoot);
   const emitted = new Map<string, { file: string; libraries: string[] }>();
   const emitAction = (
@@ -110,6 +105,13 @@ export function emitActionFiles(options: {
       return action;
     }
     let output = emitted.get(action.sourceHash);
+    const fileName = `${ACTIONS_DIRECTORY}/${action.name}-${action.sourceHash.slice(0, 16)}`;
+    // The sandbox evaluates source text, so its file is that text.
+    if (!output && bundle.actionRuntime === "sandbox") {
+      output = { file: `${fileName}.sandbox.js`, libraries: [] };
+      files.set(output.file, source);
+      emitted.set(action.sourceHash, output);
+    }
     if (!output) {
       const entry = actionEntries.get(action.sourceHash);
       const external =
@@ -121,7 +123,7 @@ export function emitActionFiles(options: {
           ? bundleWithExternalLibraries(entry, external.packages)
           : source;
       output = {
-        file: `${ACTIONS_DIRECTORY}/${action.name}-${action.sourceHash.slice(0, 16)}.cjs`,
+        file: `${fileName}.cjs`,
         libraries: external.specifiers,
       };
       files.set(output.file, createActionModule(code));

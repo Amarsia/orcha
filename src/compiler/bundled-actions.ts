@@ -1,12 +1,12 @@
 import { mapBundleActions } from "../runtime/map-actions.js";
 import type { CompiledBundle } from "../types.js";
 
-/** Returns every action's code. It is appended to `bundle.js` as a footer. */
+/** Returns every action's code. It is appended to bundled output. */
 export const ACTION_CODE_FUNCTION = "__orchaActionCode";
 
 /**
- * Splits action code out of a manifest so `bundle.js` holds each unique action
- * once. Native actions become real functions. The sandbox evaluates source
+ * Splits action code out of a manifest so bundled output holds each unique
+ * action once. Native actions become real functions. The sandbox evaluates source
  * text, so its actions stay strings.
  */
 export function splitActionCode(bundle: CompiledBundle): {
