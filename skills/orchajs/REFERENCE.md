@@ -330,7 +330,7 @@ Evaluation configuration:
   "instructions": "Judge only against confirmed session evidence.",
   "enabled": true,
   "provider": "openai",
-  "model": "gpt-5-mini",
+  "model": "gpt-5.4-mini",
   "metrics": [
     {
       "name": "groundedness",

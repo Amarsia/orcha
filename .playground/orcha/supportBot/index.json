@@ -2,9 +2,9 @@
   "name": "Support Bot",
   "description": "Resolve customer support questions with available actions.",
   "provider": "openai",
-  "model": "gpt-5-mini",
+  "model": "gpt-5.4-mini",
   "region": "provider_managed",
   "maxTokens": 2048,
-  "reasoningLevel": "minimal",
+  "reasoningLevel": "low",
   "outputType": "text"
 }

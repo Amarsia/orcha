@@ -68,7 +68,7 @@ const MATRIX_PROFILES: MatrixProfile[] = [
   {
     id: "openai-reasoning",
     provider: "openai",
-    model: process.env.OPENAI_REASONING_MODEL ?? "gpt-5-mini",
+    model: process.env.OPENAI_REASONING_MODEL ?? "gpt-5.4-mini",
     reasoningLevel: "low",
     supportsVision: true,
   },
