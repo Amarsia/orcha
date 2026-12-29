@@ -1,4 +1,4 @@
-import { OrchaError } from "./errors.js";
+import { isOrchaError, OrchaError } from "./errors.js";
 import {
   base64ToBytes,
   bytesToBase64,
@@ -434,10 +434,10 @@ export async function prepareLocalFileForProvider(
     );
   } catch (error) {
     // Both the document parser and the binary reader wrap filesystem errors.
-    const cause = error instanceof OrchaError ? error.cause : undefined;
+    const cause = isOrchaError(error) ? error.cause : undefined;
     if (
       isInlineBlobUri(content.filePath) ||
-      !(error instanceof OrchaError) ||
+      !isOrchaError(error) ||
       error.details?.filePath !== content.filePath ||
       !cause ||
       typeof cause !== "object" ||

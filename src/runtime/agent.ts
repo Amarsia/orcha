@@ -1157,7 +1157,7 @@ export class RuntimeAgent implements AgentRuntime {
         error instanceof Error ? error.message : String(error),
         createSession,
         lineage,
-        error instanceof OrchaError ? error.code : "invalid_input",
+        isOrchaError(error) ? error.code : "invalid_input",
       );
     }
     if (!content) {

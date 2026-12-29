@@ -2,6 +2,9 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// Defined only by the CommonJS build.
+declare const __ORCHA_COMMONJS__: boolean | undefined;
+
 // These paths are only known at runtime. `turbopackIgnore` stops Turbopack
 // from failing the build while trying to bundle them.
 const runtimeRequire = createRequire(import.meta.url);
@@ -76,12 +79,16 @@ export function requireRuntimeModule<T>(
 }
 
 /**
- * Loads an ESM package subpath without exposing the optional module specifier
- * to consumer bundlers.
+ * Loads an optional package subpath on demand, without exposing its specifier to
+ * consumer bundlers. It stays in the module format that is already running:
+ * import() from the CommonJS build would load a second, ESM copy of OrchaJS.
  */
 export async function importRuntimeModule<T>(
   specifierSegments: string[],
 ): Promise<T> {
+  if (typeof __ORCHA_COMMONJS__ !== "undefined") {
+    return requireRuntimeModule<T>(specifierSegments);
+  }
   return await runtimeImport(specifierSegments.join("/")) as T;
 }
 
