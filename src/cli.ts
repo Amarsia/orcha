@@ -103,17 +103,33 @@ function printActionFiles({ files, libraries }: EmittedProject): void {
   if (files.size === 0) {
     return;
   }
-  const bytes = [...files.values()].reduce(
-    (total, contents) => total + Buffer.byteLength(contents),
-    0,
-  );
-  const size =
-    bytes < 1_000_000
-      ? `${Math.ceil(bytes / 1_000)} KB`
-      : `${(bytes / 1_000_000).toFixed(1)} MB`;
+  const sizes = [...files.entries()]
+    .map(([file, contents]) => ({
+      file,
+      bytes: Buffer.byteLength(contents),
+    }))
+    .sort((left, right) => right.bytes - left.bytes);
+  const bytes = sizes.reduce((total, action) => total + action.bytes, 0);
   console.log(
-    `Built ${files.size} action file${files.size === 1 ? "" : "s"} (${size}), libraries ${libraries === "external" ? "loaded from node_modules where possible" : "bundled for this project's build tool"}`,
+    `Built ${files.size} action file${files.size === 1 ? "" : "s"} (${formatActionSize(bytes)}), libraries ${libraries === "external" ? "loaded from node_modules where possible" : "bundled for this project's build tool"}`,
   );
+  for (const action of sizes) {
+    console.log(`  ${action.file}  ${formatActionSize(action.bytes)}`);
+  }
+  for (const action of sizes) {
+    // An action this large usually has a library bundled into it.
+    if (action.bytes >= 1_000_000) {
+      console.warn(
+        `Warning: ${action.file} is ${formatActionSize(action.bytes)}. A library used only by this action is probably bundled into it. Add that library to dependencies if it should load from node_modules.`,
+      );
+    }
+  }
+}
+
+function formatActionSize(bytes: number): string {
+  return bytes < 1_000_000
+    ? `${Math.max(1, Math.ceil(bytes / 1_000))} KB`
+    : `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
 async function watchProject(

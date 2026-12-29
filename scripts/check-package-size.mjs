@@ -3,8 +3,10 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  readFile,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -95,6 +97,7 @@ try {
     checkInferenceGateway(),
     checkProviderBundles(),
     checkSandboxBundle(),
+    checkSharedActionProject(),
   ]);
   console.log("All package and bundle size checks passed.");
 } finally {
@@ -395,6 +398,115 @@ function assertExcludedInputs(name, metafile, exclusions) {
       `${name} includes unused or platform-incompatible modules:\n${unexpected.join("\n")}`,
     );
   }
+}
+
+/**
+ * A shared subagent and a heavy library must not be copied into the manifest
+ * or repeated for each agent that uses them.
+ */
+async function checkSharedActionProject() {
+  const project = join(temporaryDirectory, "shared-actions");
+  const marker = "HEAVY_LIBRARY_MARKER";
+  const libraryBody = `exports.marker = ${JSON.stringify(marker)};\nexports.payload = ${JSON.stringify("x".repeat(200_000))};\n`;
+  await mkdir(join(project, "node_modules", "heavy-lib"), { recursive: true });
+  await mkdir(join(project, "orcha", "worker", "actions", "work"), {
+    recursive: true,
+  });
+  await mkdir(join(project, "orcha", "boss"), { recursive: true });
+  await writeFile(
+    join(project, "package.json"),
+    JSON.stringify({
+      name: "shared-actions",
+      dependencies: { "heavy-lib": "1.0.0", orchajs: "1.0.0" },
+    }),
+  );
+  await writeFile(
+    join(project, "node_modules", "heavy-lib", "package.json"),
+    JSON.stringify({ name: "heavy-lib", version: "1.0.0", main: "index.js" }),
+  );
+  await writeFile(
+    join(project, "node_modules", "heavy-lib", "index.js"),
+    libraryBody,
+  );
+  await writeFile(
+    join(project, "orcha", "index.ts"),
+    [
+      'import { orcha } from "orchajs";',
+      "orcha.init({",
+      '  providers: { openai: "test-key" },',
+      "  agents: {",
+      '    worker: "./worker",',
+      '    boss: { path: "./boss", subagents: { worker: "./worker" } },',
+      "  },",
+      "});",
+      "",
+    ].join("\n"),
+  );
+  for (const agent of ["worker", "boss"]) {
+    await writeFile(
+      join(project, "orcha", agent, "index.json"),
+      JSON.stringify({ name: agent, provider: "openai", model: "gpt-test" }),
+    );
+    await writeFile(
+      join(project, "orcha", agent, "instructions.md"),
+      `${agent}.\n`,
+    );
+  }
+  await writeFile(
+    join(project, "orcha", "worker", "actions", "work", "index.json"),
+    JSON.stringify({
+      name: "work",
+      description: "Works.",
+      parameters: { type: "object" },
+    }),
+  );
+  await writeFile(
+    join(project, "orcha", "worker", "actions", "work", "index.js"),
+    'import { marker } from "heavy-lib";\nexport default () => marker;\n',
+  );
+  await mkdir(join(project, "node_modules"), { recursive: true });
+  await symlink(root, join(project, "node_modules", "orchajs"));
+  await symlink(
+    join(root, "node_modules", "esbuild"),
+    join(project, "node_modules", "esbuild"),
+  );
+  await execFileAsync(
+    process.execPath,
+    [join(root, "dist", "cli.js"), "build"],
+    { cwd: project, timeout: 30_000 },
+  );
+
+  const manifest = await readFile(join(project, ".orcha", "dist", "manifest.json"), "utf8");
+  const actions = await readdir(join(project, ".orcha", "dist", "actions"));
+  const bundle = await readFile(join(project, ".orcha", "dist", "bundle.js"), "utf8");
+  if (actions.length !== 1) {
+    throw new Error(
+      `Shared action project wrote ${actions.length} action files, expected 1.`,
+    );
+  }
+  if (manifest.includes(marker)) {
+    throw new Error("Shared action project copied library code into the manifest.");
+  }
+  const action = await readFile(
+    join(project, ".orcha", "dist", "actions", actions[0]),
+    "utf8",
+  );
+  if (action.includes(marker)) {
+    throw new Error(
+      "Shared action project bundled a declared CommonJS library into the action file.",
+    );
+  }
+  const bundleCopies = bundle.split(marker).length - 1;
+  if (bundleCopies !== 1) {
+    throw new Error(
+      `Shared action project stored the action ${bundleCopies} times in bundle.js, expected 1.`,
+    );
+  }
+  const outputSize =
+    Buffer.byteLength(manifest) +
+    Buffer.byteLength(action) +
+    Buffer.byteLength(bundle);
+  assertWithin("shared action project output", outputSize, 2 * megabyte);
 }
 
 async function checkSandboxBundle() {
