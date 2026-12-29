@@ -1,4 +1,4 @@
-import { OrchaError } from "../errors.js";
+import { isOrchaError, OrchaError } from "../errors.js";
 import "../runtime/file-access-node.js";
 import { importRuntimeModule } from "../runtime/node-module-loader.js";
 import type { ProviderName } from "../types.js";
@@ -68,7 +68,7 @@ function wrapMissingProviderDependency(
   name: ProviderName,
   error: unknown,
 ): unknown {
-  if (error instanceof OrchaError) {
+  if (isOrchaError(error)) {
     return error;
   }
   const dependency = missingProviderDependency(name, error);

@@ -24,6 +24,7 @@ await build({
   plugins: [commonJsCompatibilityPlugin()],
   define: {
     "import.meta.url": "__orchaImportMetaUrl",
+    __ORCHA_COMMONJS__: "true",
   },
   banner: {
     js: '"use strict"; const __orchaImportMetaUrl = require("url").pathToFileURL(__filename).href;',

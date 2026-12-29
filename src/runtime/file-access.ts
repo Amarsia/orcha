@@ -17,25 +17,33 @@ export interface NodeFileAccess {
   inflateRawSync: typeof import("node:zlib").inflateRawSync;
 }
 
-let nodeFileAccess: NodeFileAccess | undefined;
+/**
+ * Kept on globalThis because one process can run two copies of OrchaJS: an app
+ * that bundles it still loads providers from node_modules.
+ */
+const NODE_FILE_ACCESS_KEY = Symbol.for("orchajs.nodeFileAccess");
+const registry = globalThis as typeof globalThis & {
+  [NODE_FILE_ACCESS_KEY]?: NodeFileAccess;
+};
 
 /** @internal Registers Node's file access. */
 export function setNodeFileAccess(access: NodeFileAccess): void {
-  nodeFileAccess = access;
+  registry[NODE_FILE_ACCESS_KEY] = access;
 }
 
 export function getNodeFileAccess(): NodeFileAccess | undefined {
-  return nodeFileAccess;
+  return registry[NODE_FILE_ACCESS_KEY];
 }
 
 /** For work that has no portable alternative, such as reading a path. */
 export function requireNodeFileAccess(filePath: string): NodeFileAccess {
-  if (!nodeFileAccess) {
+  const access = getNodeFileAccess();
+  if (!access) {
     throw new OrchaError(
       "invalid_input",
       `Cannot read "${filePath}": reading a file by path needs Node.js. Attach the file's data instead.`,
       { retryable: false, details: { filePath } },
     );
   }
-  return nodeFileAccess;
+  return access;
 }
