@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
   mkdir,
@@ -250,11 +251,12 @@ test("keeps sandboxed action code as text for bundle.js", async () => {
   });
 });
 
-test("bundle.js keeps action names and survives an app's own bundling", async () => {
+test("action names survive an app's minifier without changing session hashes", async () => {
   await withProject(async (root) => {
+    const entry = resolve(root, "orcha/parser/actions/parse/index.js");
     await writeFile(
-      resolve(root, "orcha/parser/actions/parse/index.js"),
-      "class ParseError {}\nexport default () => new ParseError().constructor.name;\n",
+      entry,
+      "class ParseError {}\nfunction refund() {}\nexport default () => [new ParseError().constructor.name, refund.name];\n",
       "utf8",
     );
     await writeFile(
@@ -275,6 +277,7 @@ test("bundle.js keeps action names and survives an app's own bundling", async ()
       entryPoints: [await buildProject({ projectRoot: root })],
       outfile,
       bundle: true,
+      minify: true,
       platform: "node",
       format: "esm",
       // A banner the app's bundler cannot see, common in server builds.
@@ -287,7 +290,30 @@ test("bundle.js keeps action names and survives an app's own bundling", async ()
     const { orcha } = await import(pathToFileURL(outfile).href);
     orcha.init({ providers: { openai: "test-key" }, agents: registrations });
     const action = orcha.getCompiledBundle().agents.parser.actions.parse;
-    assert.equal(await executeNativeAction(action, {}, {}), "ParseError");
+    assert.deepEqual(await executeNativeAction(action, {}, {}), [
+      "ParseError",
+      "refund",
+    ]);
+
+    // Older browsers cannot parse the static blocks keepNames would add.
+    const compiled = compileRegistry(registrations, resolve(root, "orcha"));
+    assert.doesNotMatch(compiled.agents.parser.actions.parse.source, /static \{/);
+
+    // Sessions stored by 1.4.0 hold the hash of the build without kept names.
+    const original = await build({
+      entryPoints: [entry],
+      bundle: true,
+      write: false,
+      format: "iife",
+      globalName: "__orchaActionModule",
+      platform: "node",
+      target: "es2022",
+      logLevel: "silent",
+    });
+    assert.equal(
+      action.sourceHash,
+      createHash("sha256").update(original.outputFiles[0].text).digest("hex"),
+    );
     await orcha.close();
   });
 });
