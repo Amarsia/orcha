@@ -2,6 +2,7 @@ import {
   BrowserIndexedDbSessionDataStore,
   BrowserIndexedDbSessionStore,
 } from "../storage/browser-indexeddb.js";
+import { sharedMemorySessionStore } from "../storage/memory-session-store.js";
 import { MemorySessionDataStore } from "../storage/session-data-store.js";
 import type { RuntimePlatform } from "./platform.js";
 import {
@@ -22,10 +23,15 @@ export const browserRuntimePlatform: RuntimePlatform = {
         `Browser runtimes require storage strategy "indexeddb" or "cloud", received "${strategy}".`,
       );
     }
-    const local = new BrowserIndexedDbSessionStore(
-      manifest.key ?? manifest.name,
-      configuration.storage?.directory ?? "orchajs",
-    );
+    const agentName = manifest.key ?? manifest.name;
+    // Edge runtimes have no IndexedDB. History then lasts for this process.
+    const local =
+      typeof indexedDB === "undefined"
+        ? sharedMemorySessionStore(agentName)
+        : new BrowserIndexedDbSessionStore(
+            agentName,
+            configuration.storage?.directory ?? "orchajs",
+          );
     if (strategy !== "cloud") {
       return local;
     }

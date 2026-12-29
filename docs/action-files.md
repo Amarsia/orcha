@@ -3,8 +3,7 @@
 Compile actions into real JavaScript files that import their libraries from
 `node_modules`, like a regular framework.
 
-**Status:** Phases 1 to 3 done, except the real Lambda test (after publish) and
-the Next.js edge runtime
+**Status:** Phases 1 to 3 done, except the real Lambda test (after publish)
 **Release:** next minor, 1.5.0. All phases are finished before publishing
 
 ## Why
@@ -97,6 +96,11 @@ never loads `bundle.js`, which Phase 2 shrinks to 10.6 MB.
 
 - Bundlers now process browser and React Native action code, so an app's
   minifier renames functions and classes inside actions.
+- In a browser or React Native app, reading a file by its path fails with a
+  clear error. Attached files work as before.
+- An app without a plugin that uses a Google agent must run `orchajs build`.
+- On the Next.js edge runtime, sessions are kept in memory for the life of the
+  process. Use cloud storage when a session must survive across requests.
 
 ## Existing sessions must keep working
 
@@ -190,13 +194,12 @@ about 0.3 MB more and added a lot of complexity.
 **Test**
 - [x] React with Vite and with Webpack, and Vite with no plugin, in Chrome
 - [x] Next.js client components, Turbopack and Webpack
-- [ ] Next.js edge runtime: does not build on 1.4.0 or 1.5.0
+- [ ] Next.js edge runtime
 - [x] React Native with Expo: export, Hermes compile, action code run in Node.
       No device, and no full agent run
 - [x] Sandboxed actions: a real run, and memory, timeout and network limits
 
-Some of these only build with workarounds, on both versions. See Existing
-bugs below.
+Build bugs found here are fixed below.
 
 ## Phase 4: New user experience and release
 
@@ -209,15 +212,28 @@ bugs below.
 
 ---
 
-## Existing bugs found in testing
+## Browser build fixes
 
-All behave the same on 1.4.0. Not fixed yet.
+Found while testing Phase 3. All three behaved the same on 1.4.0.
 
-- The browser and React Native bundles import `node:fs/promises`, `node:path`
-  and others. Plain Webpack, Next.js with Webpack, and Metro cannot build them
-- Turbopack cannot build a client component that imports Orcha and is rendered
-  on the server
-- Without a plugin, Vite fails unless every provider SDK is installed
+- [x] Browser and React Native builds contained `node:` imports for reading
+      files. Node now registers that code at startup, so those builds never
+      include it
+- [x] Turbopack could not render a client component that imports Orcha on the
+      server, because it tried to bundle paths only known at runtime
+- [x] Without a plugin, Vite needed every provider SDK installed. The build now
+      adds the Google provider only when an agent uses it
+
+- [x] Next.js edge runtime: the route built, then failed because IndexedDB is
+      missing. Sessions now use memory when IndexedDB is unavailable
+
+**Test**
+- [x] Webpack, Next.js with Webpack, and Expo build with no `node:` workaround
+- [x] Vite with no plugin and no `@google/genai`; an attached docx is read
+- [x] A Google agent builds without a plugin and reaches the provider
+- [x] Turbopack renders a client component that imports Orcha on the server
+- [x] Node still reads and parses a docx from disk
+- [x] Next.js edge route completes an agent run with an action
 
 ## Also in 1.5.0
 
@@ -247,3 +263,5 @@ All behave the same on 1.4.0. Not fixed yet.
 | 2026-12-29 | 1 | Dev reload, `create-orcha`, Node ESM and CommonJS, Bun, imitated deployments and the reported project pass. Both subagent battle cases also fail on 1.4.0 |
 | 2026-12-29 | 2 | Each action once in `bundle.js`. Fixed during testing: leaving the runtime unrenamed crashed a Hono template whose build adds its own `createRequire` import |
 | 2026-12-29 | 3 | Browser, React Native and sandbox output hold each action once. Three existing build bugs found |
+| 2026-12-29 | 3 | Fixed the three browser build bugs. Edge runtime still open |
+| 2026-12-29 | 3 | Edge runtime keeps sessions in memory when IndexedDB is missing |
