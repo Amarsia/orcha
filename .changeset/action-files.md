@@ -5,7 +5,7 @@
 
 Each action is now compiled once into `.orcha/dist/actions` and loads its libraries from `node_modules`, which makes builds much smaller. Existing sessions keep working.
 
-If your app's bundler minifies code, it can now rename functions and classes inside actions. Use `instanceof` instead of comparing names, or turn on your bundler's keep-names setting.
+In browser and React Native builds that minify, functions and classes inside actions can now be renamed. Use `instanceof` instead of comparing names.
 
 If your own deploy script copies only `manifest.json`, copy the whole `.orcha/dist` directory instead.
 

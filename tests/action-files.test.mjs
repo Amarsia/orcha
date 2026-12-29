@@ -254,7 +254,7 @@ test("bundle.js keeps action names when an app minifies it", async () => {
   await withProject(async (root) => {
     await writeFile(
       resolve(root, "orcha/parser/actions/parse/index.js"),
-      "class ParseError {}\nexport default () => new ParseError().constructor.name;\n",
+      "class ParseError {}\nfunction refund() {}\nexport default () => [new ParseError().constructor.name, refund.name];\n",
       "utf8",
     );
     await writeFile(
@@ -275,6 +275,7 @@ test("bundle.js keeps action names when an app minifies it", async () => {
       entryPoints: [await buildProject({ projectRoot: root })],
       outfile,
       bundle: true,
+      minify: true,
       platform: "node",
       format: "esm",
       // A banner the app's bundler cannot see, common in server builds.
@@ -287,7 +288,10 @@ test("bundle.js keeps action names when an app minifies it", async () => {
     const { orcha } = await import(pathToFileURL(outfile).href);
     orcha.init({ providers: { openai: "test-key" }, agents: registrations });
     const action = orcha.getCompiledBundle().agents.parser.actions.parse;
-    assert.equal(await executeNativeAction(action, {}, {}), "ParseError");
+    assert.deepEqual(await executeNativeAction(action, {}, {}), [
+      "ParseError",
+      "refund",
+    ]);
     await orcha.close();
   });
 });
