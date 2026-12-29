@@ -58,16 +58,6 @@ interface PackageManifest {
   scripts?: Record<string, string>;
 }
 
-/**
- * An app's minifier renames functions and classes. keepNames records each name
- * as a string, so an action that reads one behaves the same. It would add class
- * static blocks, which older browsers cannot parse, so those are lowered.
- */
-export const KEEP_NAMES = {
-  keepNames: true,
-  supported: { "class-static-blocks": false },
-};
-
 export function loadEsbuildSync(): typeof import("esbuild").buildSync {
   try {
     return requireOptionalModule<typeof import("esbuild")>("esbuild").buildSync;
@@ -272,10 +262,9 @@ function bundleWithExternalLibraries(
     globalName: "__orchaActionModule",
     platform: "node",
     target: "es2022",
-    keepNames: KEEP_NAMES.keepNames,
     external,
     // Routes import() through the same require() as static imports.
-    supported: { ...KEEP_NAMES.supported, "dynamic-import": false },
+    supported: { "dynamic-import": false },
     logLevel: "silent",
   });
   return result.outputFiles[0]?.text ?? "";

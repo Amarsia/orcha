@@ -12,7 +12,6 @@ import { attachActionFiles } from "../runtime/action-files.js";
 import { COMPILED_MANIFEST_PATH } from "../runtime/manifest-path.js";
 import {
   emitActionFiles,
-  KEEP_NAMES,
   loadEsbuildSync,
   writeEmittedProject,
 } from "./action-files.js";
@@ -1071,7 +1070,9 @@ function compileLocalAction(
   }
 
   const buildSync = loadEsbuildSync();
-  const bundleAction = (names: Partial<typeof KEEP_NAMES> = {}) => {
+  let output: string;
+  let metafile: Metafile;
+  try {
     const result = buildSync({
       entryPoints: [entryPath],
       bundle: true,
@@ -1083,20 +1084,11 @@ function compileLocalAction(
           ? "node"
           : "browser",
       target: "es2022",
-      ...names,
       metafile: true,
       logLevel: "silent",
     });
-    return {
-      code: result.outputFiles[0]?.text ?? "",
-      metafile: result.metafile,
-    };
-  };
-  let hashed: ReturnType<typeof bundleAction>;
-  let output: string;
-  try {
-    hashed = bundleAction();
-    output = bundleAction(KEEP_NAMES).code;
+    output = result.outputFiles[0]?.text ?? "";
+    metafile = result.metafile;
   } catch (error) {
     throw new Error(
       `Local action "${agentName}/${directoryName}" could not be bundled.`,
@@ -1109,16 +1101,16 @@ function compileLocalAction(
     );
   }
 
-  // Hashing the fully bundled code without kept names keeps hashes stable for
-  // stored sessions, whatever the emitted action looks like.
+  // Hashing the fully bundled code keeps hashes stable for stored sessions,
+  // even when libraries are left out of the emitted action file.
   const compiled = {
     source: output,
-    sourceHash: createHash("sha256").update(hashed.code).digest("hex"),
+    sourceHash: createHash("sha256").update(output).digest("hex"),
   };
   compilation.compiled.set(entryPath, compiled);
   compilation.entries.set(compiled.sourceHash, {
     entryPath,
-    metafile: hashed.metafile,
+    metafile,
     workingDirectory: process.cwd(),
   });
   return compiled;
