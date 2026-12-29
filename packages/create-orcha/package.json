@@ -1,6 +1,6 @@
 {
   "name": "create-orcha",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "description": "Create a JavaScript or TypeScript AI agent project with OrchaJS, tools, tests, and local playground.",
   "type": "module",
   "license": "MIT",
