@@ -1,5 +1,11 @@
 # orchajs
 
+## 1.5.1
+
+### Patch Changes
+
+- [#192](https://github.com/Amarsia/orcha/pull/192) [`7131fdf`](https://github.com/Amarsia/orcha/commit/7131fdf1b5218a477cc2e57154b559993c2c27db) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Fix attached files failing with "reading a file by path needs Node.js" in CommonJS apps and in apps that bundle OrchaJS. CommonJS apps now load providers from the CommonJS build.
+
 ## 1.5.0
 
 ### Minor Changes
