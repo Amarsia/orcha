@@ -354,10 +354,18 @@ function toProviderResponse(
   provider: "googlegenai" | "vertexai",
 ): ProviderResponse {
   const content: ProviderAssistantBlock[] = [];
+  const stopReason = normalizeStopReason(
+    response.finishReason,
+    response.parts.some((part) => Boolean(part.functionCall)),
+    response.promptBlockReason !== undefined,
+  );
   let toolCallIndex = 0;
 
   for (const part of response.parts) {
     if (part.functionCall) {
+      if (stopReason === "max_tokens" || stopReason === "content_filter") {
+        continue;
+      }
       const call = part.functionCall;
       if (!call.name) {
         throw new Error("Google Gemini returned a function call without a name.");
@@ -402,13 +410,8 @@ function toProviderResponse(
     )
     .map((block) => block.text)
     .join("");
-  const stopReason = normalizeStopReason(
-    response.finishReason,
-    toolCalls.length > 0,
-    response.promptBlockReason !== undefined,
-  );
-
   if (
+    stopReason !== "content_filter" &&
     toolCalls.length === 0 &&
     textOutput.trim().length === 0 &&
     response.finishReason &&
@@ -727,12 +730,6 @@ function normalizeStopReason(
   if (promptBlocked) {
     return "content_filter";
   }
-  if (hasToolCalls) {
-    return "tool_call";
-  }
-  if (reason === "STOP") {
-    return "end_turn";
-  }
   if (reason === "MAX_TOKENS") {
     return "max_tokens";
   }
@@ -746,6 +743,12 @@ function normalizeStopReason(
     reason === "IMAGE_PROHIBITED_CONTENT"
   ) {
     return "content_filter";
+  }
+  if (hasToolCalls) {
+    return "tool_call";
+  }
+  if (reason === "STOP") {
+    return "end_turn";
   }
   return reason === undefined ? undefined : "unknown";
 }

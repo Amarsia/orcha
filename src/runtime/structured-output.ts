@@ -86,9 +86,10 @@ export function resolveProviderStructuredOutput(
 export function parseStructuredOutput(
   text: string,
   schema: Record<string, unknown>,
+  { allowEmbeddedJson = true }: { allowEmbeddedJson?: boolean } = {},
 ): unknown {
   const preview = previewText(text);
-  const candidate = extractJsonCandidate(text);
+  const candidate = extractJsonCandidate(text, allowEmbeddedJson);
   if (!candidate) {
     const suffix = preview
       ? ` Model returned plain text: ${JSON.stringify(preview)}`
@@ -194,7 +195,10 @@ function previewText(text: string, maxLength = 240): string | undefined {
     : compact;
 }
 
-function extractJsonCandidate(text: string): string | undefined {
+function extractJsonCandidate(
+  text: string,
+  allowEmbeddedJson: boolean,
+): string | undefined {
   const trimmed = text.trim();
   if (!trimmed) {
     return undefined;
@@ -207,43 +211,32 @@ function extractJsonCandidate(text: string): string | undefined {
     // Continue with fenced/balanced extraction.
   }
 
-  for (const match of trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi)) {
-    const candidate = match[1]?.trim();
-    if (!candidate) continue;
-    try {
-      JSON.parse(candidate);
-      return candidate;
-    } catch {
-      // Keep scanning in case an earlier fenced block was not JSON.
-    }
-  }
-
-  let firstBalanced: string | undefined;
-  for (let start = 0; start < trimmed.length; start += 1) {
-    const opening = trimmed[start];
-    if (opening !== "{" && opening !== "[") {
+  const boundaries = /```(?:(json)\b\s*|([^\r\n`]*)\r?\n)?([\s\S]*?)```|[{\[]/gi;
+  for (const match of trimmed.matchAll(boundaries)) {
+    const fenced = match[3]?.trim();
+    if (fenced !== undefined) {
+      if (fenced && (match[1] || (!match[2]?.trim() && /^[{\[]/.test(fenced)))) {
+        return fenced;
+      }
       continue;
     }
-    const candidate = extractBalancedSlice(trimmed, start);
-    if (!candidate) {
+
+    const start = match.index;
+    const rest = trimmed.slice(start);
+    // Keep supporting prose labels such as [RESUMED] before a JSON payload.
+    if (/^\[(?!(?:true|false|null)\s*\])[A-Za-z][\w .-]*\]/.test(rest)) {
       continue;
     }
-    firstBalanced ??= candidate;
-    try {
-      JSON.parse(candidate);
-      return candidate;
-    } catch {
-      // Skip prose brackets like "[RESUMED]" or "[Note]" and keep scanning.
-    }
+    // Once a payload starts, report its syntax error instead of scanning its
+    // children for a smaller value that happens to pass the output schema.
+    return allowEmbeddedJson ? extractBalancedSlice(trimmed, start) ?? rest : undefined;
   }
 
-  return firstBalanced;
+  return undefined;
 }
 
 function extractBalancedSlice(text: string, start: number): string | undefined {
-  const opening = text[start];
-  const closing = opening === "{" ? "}" : "]";
-  let depth = 0;
+  const closings: string[] = [];
   let inString = false;
   let escaped = false;
 
@@ -261,11 +254,13 @@ function extractBalancedSlice(text: string, start: number): string | undefined {
     }
     if (character === '"') {
       inString = true;
-    } else if (character === opening) {
-      depth += 1;
-    } else if (character === closing) {
-      depth -= 1;
-      if (depth === 0) {
+    } else if (character === "{" || character === "[") {
+      closings.push(character === "{" ? "}" : "]");
+    } else if (character === "}" || character === "]") {
+      if (closings.pop() !== character) {
+        return undefined;
+      }
+      if (closings.length === 0) {
         return text.slice(start, index + 1);
       }
     }

@@ -374,7 +374,15 @@ function toProviderResponse(
     });
   }
 
-  for (const call of response.toolCalls) {
+  const stopReason = normalizeStopReason(
+    response.finishReason,
+    response.toolCalls.length > 0,
+  );
+  const returnedCalls =
+    stopReason === "max_tokens" || stopReason === "content_filter"
+      ? []
+      : response.toolCalls;
+  for (const call of returnedCalls) {
     if (!call.id || !call.name) {
       throw new Error(
         "DeepSeek returned an incomplete function call.",
@@ -391,8 +399,6 @@ function toProviderResponse(
   const toolCalls = content.filter(
     (block): block is ProviderToolCall => block.type === "tool_call",
   );
-  const stopReason = normalizeStopReason(response.finishReason, toolCalls);
-
   return resolveProviderStructuredOutput(
     request,
     {
@@ -430,19 +436,19 @@ function parseToolArguments(
 
 function normalizeStopReason(
   reason: string | null | undefined,
-  toolCalls: ProviderToolCall[],
+  hasToolCalls: boolean,
 ): ProviderStopReason | undefined {
-  if (toolCalls.length > 0 || reason === "tool_calls") {
-    return "tool_call";
-  }
-  if (reason === "stop") {
-    return "end_turn";
-  }
   if (reason === "length") {
     return "max_tokens";
   }
   if (reason === "content_filter") {
     return "content_filter";
+  }
+  if (hasToolCalls || reason === "tool_calls") {
+    return "tool_call";
+  }
+  if (reason === "stop") {
+    return "end_turn";
   }
   return reason === undefined || reason === null ? undefined : "unknown";
 }

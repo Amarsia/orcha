@@ -453,7 +453,8 @@ function toProviderResponse(
   }
   if (
     response.status === "incomplete" &&
-    response.incomplete_details?.reason !== "max_output_tokens"
+    response.incomplete_details?.reason !== "max_output_tokens" &&
+    response.incomplete_details?.reason !== "content_filter"
   ) {
     throw new Error(
       `Amarsia returned an incomplete response: ${
@@ -485,6 +486,9 @@ function toProviderResponse(
       typeof item.call_id === "string" &&
       typeof item.name === "string"
     ) {
+      if (response.status === "incomplete") {
+        continue;
+      }
       content.push({
         type: "tool_call",
         callId: item.call_id,
@@ -572,12 +576,16 @@ function normalizeStopReason(
   refused: boolean,
 ): ProviderStopReason {
   if (refused) return "content_filter";
-  if (toolCalls.length > 0) return "tool_call";
   if (response.status === "incomplete") {
-    return response.incomplete_details?.reason === "max_output_tokens"
-      ? "max_tokens"
-      : "unknown";
+    if (response.incomplete_details?.reason === "max_output_tokens") {
+      return "max_tokens";
+    }
+    if (response.incomplete_details?.reason === "content_filter") {
+      return "content_filter";
+    }
+    return "unknown";
   }
+  if (toolCalls.length > 0) return "tool_call";
   return response.status === "completed" ? "end_turn" : "unknown";
 }
 

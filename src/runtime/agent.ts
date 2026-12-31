@@ -81,6 +81,7 @@ import {
 import type { ContextRuntimeDependencies } from "../context/index.js";
 import {
   isStructuredOutputError,
+  parseStructuredOutput,
   validateStructuredValue,
 } from "./structured-output.js";
 import { executeLocalAction } from "./actions/execute.js";
@@ -2238,6 +2239,47 @@ export class RuntimeAgent implements AgentRuntime {
           ...subagentExecution.events,
           toolMessage,
         ];
+        if (
+          this.#manifest.outputType === "json" &&
+          (storageCalls.length === 0 || effectiveStorageEnabled) &&
+          (historySearchCalls.length === 0 || effectiveHistorySearchEnabled) &&
+          storageCalls.length + historySearchCalls.length === response.toolCalls.length &&
+          combinedLocalResults.every((result) => !result.isError)
+        ) {
+          const output = await this.#resolveSessionToolTurnOutput(
+            response,
+            dataHandle,
+            eventRefFallback,
+          );
+          if (output !== undefined) {
+            const controlResult = await this.#applyRequestedControl(
+              sessionId,
+              writer,
+              nextEvents,
+            );
+            if (controlResult) {
+              return controlResult;
+            }
+            // Keep the provider's tool turn paired with its results in replay.
+            // The final answer is a separate projection, with no extra model usage.
+            const finalAssistantEvent = writer.create("message.created", {
+              role: "assistant",
+              status: "completed",
+              content: [{ type: "text", text: JSON.stringify(output) }],
+              parsedOutput: output,
+            });
+            publishOutput?.(output);
+            return await this.#completeRun(
+              sessionId,
+              writer,
+              nextEvents,
+              finalAssistantEvent,
+              output,
+              usage,
+              dataHandle,
+            );
+          }
+        }
         return this.#continue(
           sessionId,
           writer,
@@ -2334,52 +2376,15 @@ export class RuntimeAgent implements AgentRuntime {
         }
       }
 
-      if (
-        finalOutput !== undefined &&
-        measureJsonBytes(finalOutput) >= SESSION_DATA_INLINE_STORE_BYTES
-      ) {
-        const outputKey = buildRunOutputStorageKey(writer.run);
-        const tieredFinal = await applyTieredPayloadStorage(
-          outputKey,
-          finalOutput,
-          dataHandle,
-        );
-        if (
-          tieredFinal.offloaded &&
-          finalAssistantEvent.data.llmContent === undefined
-        ) {
-          finalAssistantEvent = {
-            ...finalAssistantEvent,
-            data: {
-              ...finalAssistantEvent.data,
-              llmContent: [
-                { type: "text", text: JSON.stringify(tieredFinal.llmPayload) },
-              ],
-            },
-          };
-        }
-      }
-
-      const completedEvents = [
-        finalAssistantEvent,
-        writer.create("run.completed", {
-          status: "completed",
-          durationMs: elapsedRunDuration(previousEvents, writer.run),
-          usage,
-        }),
-      ];
-      await this.#store.append(sessionId, completedEvents);
-      await this.#startEvaluations(
+      return await this.#completeRun(
         sessionId,
         writer,
-        [...previousEvents, ...completedEvents],
-      );
-      return {
-        sessionId,
-        status: "completed",
-        output: finalOutput,
+        previousEvents,
+        finalAssistantEvent,
+        finalOutput,
         usage,
-      };
+        dataHandle,
+      );
     } catch (error) {
       const described = isOrchaError(error)
         ? {
@@ -2423,6 +2428,76 @@ export class RuntimeAgent implements AgentRuntime {
         details: described.details,
       });
     }
+  }
+
+  async #resolveSessionToolTurnOutput(
+    response: ProviderResponse,
+    dataHandle: SessionDataHandle,
+    eventRefFallback: SessionRefFallbackResolver,
+  ): Promise<unknown> {
+    const text = response.content
+      .map((block) => (block.type === "text" ? block.text : ""))
+      .join("");
+    const schema = this.#manifest.outputSchema ?? {};
+    try {
+      // Unlike a tool-free final turn, this text may just be commentary.
+      // Require a complete JSON reply or a code block, not a JSON fragment.
+      const candidate = parseStructuredOutput(text, withSessionRefSchema(schema), {
+        allowEmbeddedJson: false,
+      });
+      const { hydrated } = await hydrateSessionRefs(candidate, dataHandle, eventRefFallback);
+      validateStructuredValue(hydrated, schema, "outputSchema");
+      return hydrated;
+    } catch {
+      // Let the model use the tool results and try again on the next turn.
+      return undefined;
+    }
+  }
+
+  async #completeRun(
+    sessionId: string,
+    writer: SessionEventWriter,
+    previousEvents: SessionEvent[],
+    finalAssistantEvent: SessionEvent,
+    finalOutput: unknown,
+    usage: Usage,
+    dataHandle: SessionDataHandle,
+  ): Promise<RunResult> {
+    if (
+      finalOutput !== undefined &&
+      measureJsonBytes(finalOutput) >= SESSION_DATA_INLINE_STORE_BYTES
+    ) {
+      const tieredFinal = await applyTieredPayloadStorage(
+        buildRunOutputStorageKey(writer.run),
+        finalOutput,
+        dataHandle,
+      );
+      if (tieredFinal.offloaded && finalAssistantEvent.data.llmContent === undefined) {
+        finalAssistantEvent = {
+          ...finalAssistantEvent,
+          data: {
+            ...finalAssistantEvent.data,
+            llmContent: [
+              { type: "text", text: JSON.stringify(tieredFinal.llmPayload) },
+            ],
+          },
+        };
+      }
+    }
+    const completedEvents = [
+      finalAssistantEvent,
+      writer.create("run.completed", {
+        status: "completed",
+        durationMs: elapsedRunDuration(previousEvents, writer.run),
+        usage,
+      }),
+    ];
+    await this.#store.append(sessionId, completedEvents);
+    await this.#startEvaluations(sessionId, writer, [
+      ...previousEvents,
+      ...completedEvents,
+    ]);
+    return { sessionId, status: "completed", output: finalOutput, usage };
   }
 
   async #startEvaluations(
