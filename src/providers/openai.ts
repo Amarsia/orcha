@@ -393,7 +393,8 @@ function toProviderResponse(
   }
   if (
     response.status === "incomplete" &&
-    response.incomplete_details?.reason !== "max_output_tokens"
+    response.incomplete_details?.reason !== "max_output_tokens" &&
+    response.incomplete_details?.reason !== "content_filter"
   ) {
     throw new Error(
       `OpenAI returned an incomplete response: ${
@@ -428,21 +429,7 @@ function toProviderResponse(
       typeof item.name === "string" &&
       typeof item.arguments === "string"
     ) {
-      if (
-        response.status === "incomplete" &&
-        response.incomplete_details?.reason === "max_output_tokens"
-      ) {
-        try {
-          content.push({
-            type: "tool_call",
-            callId: item.call_id,
-            name: item.name,
-            arguments: parseFunctionArguments(item.arguments, item.name),
-          });
-        } catch {
-          // Truncated tool call arguments due to max_output_tokens; let normalizeStopReason report max_tokens.
-        }
-      } else {
+      if (response.status !== "incomplete") {
         content.push({
           type: "tool_call",
           callId: item.call_id,
@@ -533,13 +520,17 @@ function normalizeStopReason(
   if (refused) {
     return "content_filter";
   }
+  if (response.status === "incomplete") {
+    if (response.incomplete_details?.reason === "max_output_tokens") {
+      return "max_tokens";
+    }
+    if (response.incomplete_details?.reason === "content_filter") {
+      return "content_filter";
+    }
+    return "unknown";
+  }
   if (toolCalls.length > 0) {
     return "tool_call";
-  }
-  if (response.status === "incomplete") {
-    return response.incomplete_details?.reason === "max_output_tokens"
-      ? "max_tokens"
-      : "unknown";
   }
   return response.status === "completed" ? "end_turn" : "unknown";
 }
