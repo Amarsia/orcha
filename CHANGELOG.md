@@ -1,5 +1,11 @@
 # orchajs
 
+## 1.5.2
+
+### Patch Changes
+
+- [#194](https://github.com/Amarsia/orcha/pull/194) [`ad75957`](https://github.com/Amarsia/orcha/commit/ad759575698dbaae99ee27837d24166df3db1f11) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Preserve a JSON agent's complete answer when the same model reply contains only successful session-storage or session-history calls. Resolve references to entries written in that reply and validate the hydrated answer before completing the run. Reject malformed final JSON instead of treating a nested fragment as the answer. Preserve explicit truncation and filtering signals even when the provider also returns tool calls.
+
 ## 1.5.1
 
 ### Patch Changes
