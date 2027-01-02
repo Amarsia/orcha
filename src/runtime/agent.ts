@@ -1233,7 +1233,8 @@ export class RuntimeAgent implements AgentRuntime {
           );
         }
       }
-      if (getPendingClientActions(previousEvents)) {
+      const pending = getPendingClientActions(previousEvents);
+      if (pending && !pending.resolvedResults) {
         return failure(
           sessionId,
           "client_action_required",
@@ -3824,9 +3825,10 @@ function getPendingClientActions(
   }
   const terminal = events.find(
     (event) =>
-      event.run === paused.run &&
       event.sequence > paused.sequence &&
-      (event.type === "run.completed" || event.type === "run.failed"),
+      ((event.run === paused.run &&
+        (event.type === "run.completed" || event.type === "run.failed")) ||
+        event.type === "run.started"),
   );
   if (terminal) {
     return undefined;
@@ -3853,6 +3855,23 @@ function getPendingClientActions(
       event.type === "client_action.resolved" &&
       event.sequence > requested.sequence,
   );
+
+  // If the client actions were already resolved and the resumed run was later
+  // explicitly paused/stopped by the user, the session is no longer waiting on
+  // those client actions.
+  if (resolved) {
+    const pausedAfterResolve = events.find(
+      (event) =>
+        event.sequence > resolved.sequence &&
+        ((event.run === paused.run &&
+          event.type === "run.paused" &&
+          event.data.status === "paused") ||
+          event.type === "session.paused"),
+    );
+    if (pausedAfterResolve) {
+      return undefined;
+    }
+  }
 
   return {
     run: paused.run,
@@ -5444,7 +5463,8 @@ function projectSessionSnapshot(events: SessionEvent[]): SessionSnapshot {
     createdAt: created.timestamp,
     updatedAt: events.at(-1)?.timestamp ?? created.timestamp,
     runStatus,
-    pendingClientActions: pending?.calls ?? [],
+    pendingClientActions:
+      pending && !pending.resolvedResults ? pending.calls : [],
     lineage: sessionLineage(events),
     lastOutput: publicAssistantOutput(lastAssistant),
     usage: latestUsageEvent && isUsage(latestUsageEvent.data.usage)
