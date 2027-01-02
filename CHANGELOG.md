@@ -1,5 +1,11 @@
 # orchajs
 
+## 1.5.3
+
+### Patch Changes
+
+- [#196](https://github.com/Amarsia/orcha/pull/196) [`8756550`](https://github.com/Amarsia/orcha/commit/875655031a2050d8db526ccb59ca9b96db7b421a) Thanks [@anuj-sia](https://github.com/anuj-sia)! - Clear resolved client-action calls from session snapshots after the run is resumed or explicitly paused. This prevents stale `pendingClientActions` from causing normal `resume(sessionId, { content })` calls to be treated as conflicting client-action results.
+
 ## 1.5.2
 
 ### Patch Changes
